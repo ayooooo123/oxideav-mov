@@ -12,8 +12,13 @@
 
 use crate::audio_params::PcmLayout;
 use crate::demuxer;
-use crate::muxer::{AudioEntryV2, MovMuxer, MuxSample, MuxTrackKind};
+use crate::muxer::{
+    AudioEntryV2, ExternalSampleLocation, MovMetadata, MovMuxer, MuxEdit, MuxSample, MuxTrackKind,
+    VisualExtensions,
+};
 use crate::track::LpcmFlags;
+
+use std::io::SeekFrom;
 
 use oxideav_core::{
     CodecParameters, CodecTag, ContainerRegistry, Error, MediaType, Muxer, Packet, Result,
@@ -103,6 +108,10 @@ struct AudioPlan {
     v2: Option<AudioEntryV2>,
     /// A framed `chan` extension atom, or empty.
     chan: Vec<u8>,
+    /// Bytes of one audio frame when the sample table counts frames
+    /// (uncompressed sound and the one-byte-per-sample companded
+    /// formats), `None` when each packet is one table sample.
+    frame_bytes: Option<u32>,
 }
 
 /// The sound sample description that states an audio stream's facts
@@ -139,6 +148,7 @@ fn audio_description(params: &CodecParameters, sample_rate: u32) -> Result<Audio
             (false, true, 16, false) => Some((*b"sowt", 16)),
             _ => None,
         };
+        let frame_bytes = Some(l.bits / 8 * u32::from(channels));
         if let (Some((format, bits)), true) = (v0, classic) {
             return Ok(AudioPlan {
                 format,
@@ -146,6 +156,7 @@ fn audio_description(params: &CodecParameters, sample_rate: u32) -> Result<Audio
                 bits,
                 v2: None,
                 chan,
+                frame_bytes,
             });
         }
         let mut flags = LpcmFlags::IS_PACKED;
@@ -169,6 +180,7 @@ fn audio_description(params: &CodecParameters, sample_rate: u32) -> Result<Audio
                 const_lpcm_frames_per_audio_packet: 1,
             }),
             chan,
+            frame_bytes,
         });
     }
     let format = fourcc_for(params)?;
@@ -176,23 +188,62 @@ fn audio_description(params: &CodecParameters, sample_rate: u32) -> Result<Audio
         audio_sample_rate: f64::from(sample_rate),
         ..AudioEntryV2::default()
     });
+    // QTFF 2012-08-14 pp. 187 – 188: the companded formats hold one
+    // byte per sample per channel.
+    let frame_bytes = matches!(&format, b"ulaw" | b"alaw").then_some(u32::from(channels));
     Ok(AudioPlan {
         format,
         channels,
         bits: 16,
         v2,
         chan,
+        frame_bytes,
     })
 }
 
-/// One buffered input packet, timestamps in the stream's own
-/// time base.
-struct PendingSample {
-    data: Vec<u8>,
+/// The `colr` record stating a colour signal; `None` when the signal
+/// says nothing. A signalled range needs the `nclx` record (ISO/IEC
+/// 14496-12 §12.1.5, with its full-range flag); with the range left
+/// open the QuickTime `nclc` record (QTFF 2012-08-14 p. 162), which
+/// has no range field, says exactly as much.
+fn colr_for(signal: &oxideav_core::ColorSignal) -> Option<crate::media_meta::ColorParameters> {
+    use crate::media_meta::ColorParametersKind;
+    if signal.is_unspecified() {
+        return None;
+    }
+    let primaries = u16::from(signal.primaries.code_point());
+    let transfer = u16::from(signal.transfer.code_point());
+    let matrix = u16::from(signal.matrix.code_point());
+    let kind = match signal.range {
+        oxideav_core::ColorRange::Full | oxideav_core::ColorRange::Limited => {
+            ColorParametersKind::Nclx {
+                primaries,
+                transfer,
+                matrix,
+                full_range: signal.range == oxideav_core::ColorRange::Full,
+            }
+        }
+        _ => ColorParametersKind::Nclc {
+            primaries,
+            transfer,
+            matrix,
+        },
+    };
+    Some(crate::media_meta::ColorParameters { kind })
+}
+
+/// One input packet already written to the output: where its bytes
+/// are, and its timestamps in the stream's own time base.
+struct WrittenSample {
+    offset: u64,
+    size: u32,
     dts: i64,
     pts: i64,
     duration: Option<i64>,
     keyframe: bool,
+    /// Decode-only: not part of the presentation (decoder priming, a
+    /// trimmed head).
+    discard: bool,
 }
 
 /// Per-stream accumulation state for [`MovRegistryMuxer`].
@@ -203,6 +254,10 @@ struct PendingTrack {
     /// Ticks-per-value multiplier — the stream time base's numerator,
     /// so `value × tick_num` is in `media_timescale` units.
     tick_num: i64,
+    /// The stream time base's denominator (the media timescale,
+    /// except for frame-counted sound, whose timescale is the sample
+    /// rate).
+    time_base_den: i64,
     /// Codec-config extension atoms for the `stsd` entry: the
     /// stream's extradata (a bare configuration record, as the
     /// demuxer surfaces it) framed as the format's configuration atom
@@ -211,7 +266,22 @@ struct PendingTrack {
     /// The QTFF version-2 sound description the track is written
     /// with (`lpcm` and multichannel / high-rate audio).
     sound_v2: Option<AudioEntryV2>,
-    samples: Vec<PendingSample>,
+    /// See [`AudioPlan::frame_bytes`].
+    frame_bytes: Option<u32>,
+    /// The stream's language tag, written to `mdhd` (a three-letter
+    /// ISO 639-2/T code) or to an `elng` (anything longer).
+    language: Option<String>,
+    /// The video stream's colour signal as a `colr` record, when any
+    /// of it is specified.
+    color: Option<crate::media_meta::ColorParameters>,
+    /// One row per packet written (per run of frames for a
+    /// frame-counted sound track).
+    written: Vec<WrittenSample>,
+    /// Frame-counted sound: the bytes of a frame whose rest arrives
+    /// with the next packet.
+    carry: Vec<u8>,
+    /// Frame-counted sound: the first packet's presentation time.
+    frames_start: Option<i64>,
     /// Synthesised decode time for the next packet that arrives
     /// without any timestamp of its own.
     next_auto_dts: i64,
@@ -220,19 +290,148 @@ struct PendingTrack {
 /// [`Muxer`]-trait adapter over [`MovMuxer`] for the
 /// [`ContainerRegistry`] path.
 ///
-/// The QTFF non-fragmented layout needs the complete sample tables
-/// before anything can be finalized, so packets are buffered:
-/// `write_header` only validates state, `write_packet` accumulates,
-/// and `write_trailer` performs the entire encode and single write to
-/// the output. Missing per-packet durations are recovered at trailer
-/// time from decode-timestamp deltas (last sample: previous duration,
-/// or 1 tick).
+/// Packet payloads go to the output as they arrive; only a
+/// table row per packet is kept. `write_header` writes `ftyp`, a
+/// `wide` placeholder and the `mdat` header; `write_packet` appends
+/// the payload (so the media is interleaved in arrival order, a chunk
+/// per run of one stream's packets); `write_trailer` patches the
+/// `mdat` size — widening the header over the `wide` atom when the
+/// payload passes 4 GiB (QTFF 2012-08-14 p. 22) — and appends the
+/// `moov`. Missing per-packet durations are recovered at trailer time
+/// from decode-timestamp deltas (last sample: previous duration, or 1
+/// tick).
 pub struct MovRegistryMuxer {
     out: Box<dyn WriteSeek>,
     tracks: Vec<PendingTrack>,
     header_written: bool,
     finished: bool,
+    /// Output position of the first byte this muxer writes.
+    base: u64,
+    /// Bytes handed to the muxer so far, relative to `base`: the
+    /// file offset of the next payload byte.
+    pos: u64,
+    /// Payload bytes not yet passed to `out`.
+    block: Vec<u8>,
 }
+
+/// Movie timescale of the written file (QTFF's customary 600).
+const MOVIE_TIMESCALE: u32 = 600;
+
+/// An instant as `ticks / timescale` seconds.
+#[derive(Clone, Copy)]
+struct Instant {
+    ticks: i128,
+    timescale: i128,
+}
+
+impl Instant {
+    fn cmp_seconds(&self, other: &Self) -> std::cmp::Ordering {
+        (self.ticks * other.timescale).cmp(&(other.ticks * self.timescale))
+    }
+}
+
+/// What a stream's packets present: from when, starting where in the
+/// media, for how long.
+struct PresentedSpan {
+    /// Presentation time of the earliest presented packet.
+    start: Instant,
+    /// Media time (media timescale ticks from the first packet's
+    /// decode time) of that packet.
+    media_start: i64,
+    /// Presented duration in media timescale ticks.
+    duration: i128,
+    /// The media timescale (`duration`'s unit; the start instant has
+    /// its own).
+    media_timescale: i128,
+}
+
+impl PresentedSpan {
+    /// The edit list placing this span on the movie timeline (QTFF
+    /// 2012-08-14 pp. 46 – 48): an empty edit for the time before the
+    /// stream starts, then one segment entering the media at its
+    /// first presented instant — skipping decode-only leading packets
+    /// and the reordering delay of the composition offsets. Empty
+    /// when the media plays from its start at the origin, which needs
+    /// no edit list.
+    fn edits(&self, origin: &Instant) -> Vec<MuxEdit> {
+        let movie = i128::from(MOVIE_TIMESCALE);
+        let ts = self.start.timescale;
+        // start − origin, in movie ticks, to the nearest tick.
+        let delay_num = self.start.ticks * origin.timescale - origin.ticks * ts;
+        let delay_den = ts * origin.timescale;
+        let delay = ((delay_num * movie + delay_den / 2) / delay_den).max(0) as u64;
+        if delay == 0 && self.media_start == 0 {
+            return Vec::new();
+        }
+        // The whole presented span, rounded up to a movie tick.
+        let media = self.media_timescale;
+        let duration = ((self.duration * movie + media - 1) / media).max(1) as u64;
+        let mut edits = Vec::with_capacity(2);
+        if delay > 0 {
+            edits.push(MuxEdit::empty(delay));
+        }
+        edits.push(MuxEdit::segment(duration, self.media_start));
+        edits
+    }
+}
+
+impl PendingTrack {
+    /// The span this stream's packets present, from their timestamps
+    /// (decode-only packets — the `discard` flag — present nothing).
+    /// `None` when no packet is presented.
+    fn presented(&self) -> Option<PresentedSpan> {
+        let timescale = i128::from(self.media_timescale);
+        if let Some(frame) = self.frame_bytes {
+            // One tick per frame at the sample rate; the first
+            // packet's time is in the stream's time base.
+            let frames: i128 = self
+                .written
+                .iter()
+                .map(|w| i128::from(w.size / frame))
+                .sum();
+            let start = i128::from(self.frames_start?) * i128::from(self.tick_num);
+            let base = i128::from(self.time_base_den);
+            return Some(PresentedSpan {
+                start: Instant {
+                    ticks: start,
+                    timescale: base,
+                },
+                media_start: 0,
+                duration: frames,
+                media_timescale: timescale,
+            });
+        }
+        let first_dts = self.written.first()?.dts;
+        let presented = || self.written.iter().filter(|w| !w.discard);
+        let start = presented().map(|w| w.pts).min()?;
+        let end = presented()
+            .map(|w| w.pts.saturating_add(w.duration.unwrap_or(0).max(0)))
+            .max()?;
+        let tick = i128::from(self.tick_num);
+        Some(PresentedSpan {
+            start: Instant {
+                ticks: i128::from(start) * tick,
+                timescale,
+            },
+            media_start: i64::try_from((i128::from(start) - i128::from(first_dts)).max(0) * tick)
+                .ok()?,
+            duration: (i128::from(end) - i128::from(start)).max(0) * tick,
+            media_timescale: timescale,
+        })
+    }
+}
+
+/// File offset of the `wide` placeholder: right after the 28-byte
+/// `ftyp`.
+const WIDE_AT: u64 = 28;
+/// File offset of the first `mdat` payload byte: `ftyp`, `wide`, and
+/// the 8-byte `mdat` header.
+const PAYLOAD_AT: u64 = WIDE_AT + 16;
+/// Payload bytes gathered before they are passed to the output.
+const BLOCK: usize = 256 * 1024;
+/// Most bytes one frame-run row may grow to by absorbing the packets
+/// that follow it contiguously.
+const MAX_RUN_BYTES: u32 = 1 << 20;
 
 /// [`ContainerRegistry`] muxer factory (`OpenMuxerFn`) for the `mov`
 /// format. Accepts video and audio streams; each stream's codec
@@ -255,6 +454,7 @@ pub fn open_muxer(output: Box<dyn WriteSeek>, streams: &[StreamInfo]) -> Result<
         }
         let mut v2 = None;
         let mut chan = Vec::new();
+        let mut frame_bytes = None;
         let kind = match s.params.media_type {
             MediaType::Video => MuxTrackKind::Video {
                 format: fourcc_for(&s.params)?,
@@ -271,6 +471,7 @@ pub fn open_muxer(output: Box<dyn WriteSeek>, streams: &[StreamInfo]) -> Result<
                 let plan = audio_description(&s.params, sample_rate)?;
                 v2 = plan.v2;
                 chan = plan.chan;
+                frame_bytes = plan.frame_bytes;
                 MuxTrackKind::Audio {
                     format: plan.format,
                     channels: plan.channels,
@@ -295,13 +496,28 @@ pub fn open_muxer(output: Box<dyn WriteSeek>, streams: &[StreamInfo]) -> Result<
         if !crate::codec_config::has_top_level_atom(&extra, b"chan") {
             extra.extend_from_slice(&chan);
         }
+        // A frame-counted table has one tick per frame: its media
+        // timescale is the sample rate whatever the stream's time
+        // base.
+        let frame_rate = match (&kind, frame_bytes) {
+            (MuxTrackKind::Audio { sample_rate, .. }, Some(_)) => Some(*sample_rate),
+            _ => None,
+        };
         tracks.push(PendingTrack {
             kind,
-            media_timescale: s.time_base.den() as u32,
+            media_timescale: frame_rate.unwrap_or(s.time_base.den() as u32),
             tick_num: s.time_base.num(),
+            time_base_den: s.time_base.den(),
             extra,
             sound_v2: v2,
-            samples: Vec::new(),
+            frame_bytes,
+            language: s.params.language.clone().filter(|l| !l.is_empty()),
+            color: (s.params.media_type == MediaType::Video)
+                .then(|| colr_for(&s.params.color_signal))
+                .flatten(),
+            written: Vec::new(),
+            carry: Vec::new(),
+            frames_start: None,
             next_auto_dts: 0,
         });
     }
@@ -310,7 +526,32 @@ pub fn open_muxer(output: Box<dyn WriteSeek>, streams: &[StreamInfo]) -> Result<
         tracks,
         header_written: false,
         finished: false,
+        base: 0,
+        pos: 0,
+        block: Vec::new(),
     }))
+}
+
+impl MovRegistryMuxer {
+    /// Append payload bytes at the current file position.
+    fn put(&mut self, data: &[u8]) -> Result<()> {
+        if self.block.len() + data.len() > BLOCK {
+            self.flush_block()?;
+        }
+        if data.len() >= BLOCK {
+            self.out.write_all(data).map_err(Error::from)?;
+        } else {
+            self.block.extend_from_slice(data);
+        }
+        self.pos += data.len() as u64;
+        Ok(())
+    }
+
+    fn flush_block(&mut self) -> Result<()> {
+        self.out.write_all(&self.block).map_err(Error::from)?;
+        self.block.clear();
+        Ok(())
+    }
 }
 
 impl Muxer for MovRegistryMuxer {
@@ -325,9 +566,16 @@ impl Muxer for MovRegistryMuxer {
         if self.header_written {
             return Err(Error::invalid("MOV muxer: header already written"));
         }
-        // Nothing hits the output yet: the non-fragmented QTFF layout
-        // is finalized in one piece at write_trailer once the sample
-        // tables are complete.
+        self.base = self.out.stream_position().map_err(Error::from)?;
+        let mut head = crate::muxer::build_ftyp();
+        debug_assert_eq!(head.len() as u64, WIDE_AT);
+        head.extend_from_slice(&8u32.to_be_bytes());
+        head.extend_from_slice(b"wide");
+        // Size 0 — "extends to the end of the file" — until the
+        // trailer states the real one.
+        head.extend_from_slice(&0u32.to_be_bytes());
+        head.extend_from_slice(b"mdat");
+        self.put(&head)?;
         self.header_written = true;
         Ok(())
     }
@@ -353,17 +601,63 @@ impl Muxer for MovRegistryMuxer {
             // description's codec-config atoms, not the sample stream.
             return Ok(());
         }
+        let offset = self.pos;
+        if let Some(frame) = track.frame_bytes {
+            // Frame-counted sound: the packets are one continuous run
+            // of frames, a tick each at the sample rate. Only whole
+            // frames are written; the split frame's head waits for
+            // its rest.
+            let frame = frame as usize;
+            if track.frames_start.is_none() {
+                track.frames_start = Some(packet.pts.or(packet.dts).unwrap_or(0));
+            }
+            let carried = std::mem::take(&mut track.carry);
+            let total = carried.len() + packet.data.len();
+            let whole = total - total % frame;
+            if whole == 0 {
+                track.carry = carried;
+                track.carry.extend_from_slice(&packet.data);
+                return Ok(());
+            }
+            let from_packet = whole - carried.len();
+            track.carry.extend_from_slice(&packet.data[from_packet..]);
+            let size = u32::try_from(whole)
+                .map_err(|_| Error::invalid(format!("MOV muxer: stream {idx} packet too large")))?;
+            match track.written.last_mut() {
+                Some(last)
+                    if last.offset + u64::from(last.size) == offset
+                        && last.size.saturating_add(size) <= MAX_RUN_BYTES =>
+                {
+                    last.size += size
+                }
+                _ => track.written.push(WrittenSample {
+                    offset,
+                    size,
+                    dts: 0,
+                    pts: 0,
+                    duration: None,
+                    keyframe: true,
+                    discard: false,
+                }),
+            }
+            self.put(&carried)?;
+            return self.put(&packet.data[..from_packet]);
+        }
+        let size = u32::try_from(packet.data.len())
+            .map_err(|_| Error::invalid(format!("MOV muxer: stream {idx} packet too large")))?;
         let dts = packet.dts.or(packet.pts).unwrap_or(track.next_auto_dts);
         let pts = packet.pts.unwrap_or(dts);
         track.next_auto_dts = dts.saturating_add(packet.duration.unwrap_or(1).max(1));
-        track.samples.push(PendingSample {
-            data: packet.data.clone(),
+        track.written.push(WrittenSample {
+            offset,
+            size,
             dts,
             pts,
             duration: packet.duration,
             keyframe: packet.flags.keyframe,
+            discard: packet.flags.discard,
         });
-        Ok(())
+        self.put(&packet.data)
     }
 
     fn write_trailer(&mut self) -> Result<()> {
@@ -375,24 +669,52 @@ impl Muxer for MovRegistryMuxer {
         if self.finished {
             return Err(Error::invalid("MOV muxer: already finalized"));
         }
-        let mut m = MovMuxer::new();
-        for (i, t) in self.tracks.iter().enumerate() {
-            if t.samples.is_empty() {
-                return Err(Error::invalid(format!(
-                    "MOV muxer: stream {i} received no packets"
-                )));
-            }
-            let n = t.samples.len();
+        if let Some(i) = self.tracks.iter().position(|t| t.written.is_empty()) {
+            return Err(Error::invalid(format!(
+                "MOV muxer: stream {i} received no packets"
+            )));
+        }
+        let mut m = MovMuxer::new().with_movie_timescale(MOVIE_TIMESCALE);
+        let spans: Vec<Option<PresentedSpan>> =
+            self.tracks.iter().map(PendingTrack::presented).collect();
+        // The presentation starts at the earliest presented instant
+        // of any stream.
+        let origin = spans
+            .iter()
+            .flatten()
+            .map(|s| s.start)
+            .min_by(|a, b| a.cmp_seconds(b));
+        for (t, span) in self.tracks.iter_mut().zip(&spans) {
+            // The rows move into the encoder: a failed finalization is
+            // terminal either way.
+            let written = std::mem::take(&mut t.written);
+            let n = written.len();
+            let locations: Vec<ExternalSampleLocation> = written
+                .iter()
+                .map(|w| {
+                    ExternalSampleLocation::default()
+                        .with_offset(w.offset)
+                        .with_size(w.size)
+                })
+                .collect();
             let mut samples = Vec::with_capacity(n);
             let mut prev_duration: i64 = 1;
-            for (j, s) in t.samples.iter().enumerate() {
+            for (j, s) in written.iter().enumerate() {
+                if let Some(frame) = t.frame_bytes {
+                    samples.push(
+                        MuxSample::default()
+                            .with_duration(s.size / frame)
+                            .with_keyframe(true),
+                    );
+                    continue;
+                }
                 // Recover a missing duration from the decode-time gap
                 // to the next sample; the final sample reuses the
                 // previous duration (QTFF sample durations must be
                 // positive, so degrade to 1 tick at worst).
                 let dur_ticks = match s.duration {
                     Some(d) if d > 0 => d,
-                    _ if j + 1 < n => (t.samples[j + 1].dts - s.dts).max(1),
+                    _ if j + 1 < n => (written[j + 1].dts - s.dts).max(1),
                     _ => prev_duration,
                 };
                 prev_duration = dur_ticks;
@@ -401,20 +723,70 @@ impl Muxer for MovRegistryMuxer {
                     .clamp(1, u32::MAX as i64) as u32;
                 let offset = (s.pts - s.dts).saturating_mul(t.tick_num);
                 let composition_offset = offset.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
-                samples.push(MuxSample {
-                    data: s.data.clone(),
-                    duration: scaled_dur,
-                    keyframe: s.keyframe,
-                    composition_offset,
-                });
+                samples.push(
+                    MuxSample::default()
+                        .with_duration(scaled_dur)
+                        .with_keyframe(s.keyframe)
+                        .with_composition_offset(composition_offset),
+                );
             }
             let id = m.add_track(t.kind.clone(), t.media_timescale, samples, &t.extra);
+            m.set_written_media(id, locations)?;
+            if let Some(frame) = t.frame_bytes {
+                m.set_sound_frame_size(id, frame)?;
+            }
             if let Some(v2) = t.sound_v2 {
                 m.set_sound_description_v2(id, v2)?;
             }
+            if let (Some(span), Some(origin)) = (span, &origin) {
+                let edits = span.edits(origin);
+                if !edits.is_empty() {
+                    m.set_edit_list(id, &edits)?;
+                }
+            }
+            if let Some(language) = &t.language {
+                match <[u8; 3]>::try_from(language.as_bytes()) {
+                    Ok(code) if code.iter().all(u8::is_ascii_lowercase) => {
+                        m.set_track_language(id, MovMetadata::iso_language(code))?
+                    }
+                    _ => m.set_track_extended_language(id, language)?,
+                }
+            }
+            if let Some(colr) = &t.color {
+                m.set_visual_extensions(
+                    id,
+                    VisualExtensions::default().with_colr(Some(colr.clone())),
+                )?;
+            }
         }
-        m.write_to(&mut self.out)?;
-        self.out.flush().map_err(Error::from)?;
+        let moov = m.encode_movie_resource()?;
+        self.flush_block()?;
+
+        // State the `mdat` size: in its 32-bit field, or — past
+        // 4 GiB — in an extended header started 8 bytes earlier, over
+        // the `wide` placeholder.
+        let payload = self.pos - PAYLOAD_AT;
+        let io = |e: std::io::Error| Error::from(e);
+        if let Ok(size) = u32::try_from(payload + 8) {
+            self.out
+                .seek(SeekFrom::Start(self.base + WIDE_AT + 8))
+                .map_err(io)?;
+            self.out.write_all(&size.to_be_bytes()).map_err(io)?;
+        } else {
+            self.out
+                .seek(SeekFrom::Start(self.base + WIDE_AT))
+                .map_err(io)?;
+            let mut header = Vec::with_capacity(16);
+            header.extend_from_slice(&1u32.to_be_bytes());
+            header.extend_from_slice(b"mdat");
+            header.extend_from_slice(&(payload + 16).to_be_bytes());
+            self.out.write_all(&header).map_err(io)?;
+        }
+        self.out
+            .seek(SeekFrom::Start(self.base + self.pos))
+            .map_err(io)?;
+        self.out.write_all(&moov).map_err(io)?;
+        self.out.flush().map_err(io)?;
         self.finished = true;
         Ok(())
     }

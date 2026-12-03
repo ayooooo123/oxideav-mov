@@ -9,6 +9,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Frame-counted sound tables (QTFF 2012-08-14 pp. 179 – 180). A sound
+  track whose table counts audio frames — one constant sample size,
+  one tick per sample, no version-1 Compression ID `-2` — is read
+  chunk by chunk in packets of up to 1024 frames
+  (`MovDemuxer::set_sound_frames_per_packet`, `sound_packeting`,
+  `SampleTable::is_frame_counted` / `iter_frame_packets`,
+  `FramePacketing`), and a seek lands on the exact frame. The
+  one-byte-per-sample tables of fixed-ratio compressed sound are
+  converted to bytes through the version-1 `samplesPerPacket` /
+  `bytesPerFrame` fields (and the version-0 channel count × sample
+  width for uncompressed sound) and cut at whole compressed frames.
+- `MovMuxer::set_sound_frame_size` writes a frame-counted sound track
+  (constant-size `stsz`, one-tick `stts`, chunk tables counting
+  frames). The registry muxer uses it for every PCM flavour and for
+  `ulaw` / `alaw`, whatever packet sizes it is fed (a frame split
+  across packets is rejoined).
+- Applied edit lists cut sound frame runs where presentation starts
+  and stops (`edit::media_cut_points`), so the edited stream of a
+  frame-counted track — and an edited-timeline seek into it — is
+  exact to the frame.
+- Growing files: once the movie atom has been read, a top-level atom
+  running past the end of the input (a `mdat` still arriving, a
+  fragment in progress, a cut header) ends the walk instead of
+  failing the open; `MovDemuxer::is_truncated` reports it. Samples
+  whose bytes are present read back, the first missing one fails at
+  its own read.
+- Stream metadata from the container: `CodecParameters::language`
+  (the `elng` extended tag, else the `mdhd` packed ISO 639-2/T code)
+  and `color_signal` (`colr` `nclx` code points and range; `nclc`
+  indices with the range left open). The registry muxer writes both
+  back (`mdhd` / `elng`; `nclx` for a signalled range, `nclc`
+  otherwise).
+- `StartTimecode::frame_number` / `timecode`: the starting timecode
+  whether the sample integer is the packed record of QTFF p. 192 or
+  the frame number the record is calculated from (a record outside a
+  timecode's limits cannot be packed); `TimecodeRecord::to_raw` /
+  `is_in_range`.
+- The registry muxer derives each track's edit list from its
+  packets' timestamps: an empty edit for a stream that starts after
+  the earliest one, and a segment entering the media at the first
+  presented instant — past decode-only (`discard`-flagged) leading
+  packets and the reordering delay. A movie demuxed with
+  `apply_edit_lists(true)` + `emit_never_presented(true)` and written
+  back keeps its presentation: a black-box reader reports the same
+  start, duration and decoded frames for an H.264 (B-frames) + AAC
+  (priming) movie.
+- QuickTime partial sync sample atom (`stps`, QTFF 2012-08-14
+  pp. 108 – 109): read onto `SampleTable::stps`
+  (`is_partial_sync`, `MovDemuxer::partial_sync_samples`,
+  `parse_stps`), written by `MovMuxer::set_partial_sync_samples`.
+- `MovMuxer::set_written_media` + `encode_movie_resource`: declare
+  sample bytes the caller has already written into the output and
+  take the `moov` alone — the building blocks of a streaming writer.
+- `benches/long_file.rs`: mux / open / drain / seek timings on a
+  synthesised one-hour movie.
+
 - `SampleAuxStream::new(per_sample)`, `SampleToGroupWrite::new(grouping_type, indices)`
   and `TrackReference::new(reference_type, track_ids)`.
 - `with_<field>` builder setters on the muxer input records `MuxSample`,
@@ -26,6 +82,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Requires the PearTube oxideav-core fork (`Demuxer::packet_metadata`).
 
 ### Changed
+
+- Uncompressed sound is emitted in packets of up to 1024 frames
+  instead of one packet per frame; `set_sound_frames_per_packet(1)`
+  restores the old cut. The queue of a one-hour 48 kHz PCM track
+  drops from 172.8 million entries to 168 750.
+- Seeking uses a per-track sync index (binary search) instead of a
+  scan of the whole packet queue.
+- A sample whose bytes the input is known to hold is read with one
+  exact allocation and one read, and consecutive samples need no seek
+  between them (draining a one-hour movie from a `File`: 451 k →
+  2.45 M packets/s). A declared size the input cannot back fails
+  without allocating; the input length is re-measured first, so a
+  file that has grown since the open reads on.
+- The registry muxer streams: payloads are written as packets arrive
+  (`ftyp`, `wide`, `mdat`, then `moov` at the trailer; media
+  interleaved in arrival order) and only a table row per packet is
+  kept, instead of buffering the whole movie and encoding it at
+  `write_trailer`. The `mdat` header widens over the `wide`
+  placeholder past 4 GiB.
+- `MovMuxer::write_to` writes the `mdat` payload straight from the
+  samples in 256 KiB blocks instead of building the whole file in
+  memory first.
 
 - `#[non_exhaustive]` on the muxer input records above; on the decoded
   aggregates `MovDemuxer`, `Track`, `SampleDescription`, `SampleTable`,
@@ -82,6 +160,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   FFmpeg's `mov_finalize_stsd_codec` forces it. 3GPP fixes the sample
   entry's channel count at 2, which made the AMR decoders expect two
   frames a packet and fail.
+- A QuickTime Metadata atom (`hdlr` `mdta` + `keys` + `ilst`) filed
+  as a `meta` entry of a `udta` list (movie or track scope) was left
+  as an opaque user-data entry; it now fills `meta` / `qt_metadata`
+  like one directly in `moov` / `trak` (which takes precedence).
+- Fragmented movies reported a zero stream duration and
+  `duration_micros()` (the `moov` sample tables are empty); both now
+  run to the end of the last fragment sample (`mehd` when larger).
+- The registry muxer wrote uncompressed sound with one table sample
+  per input packet (a multi-frame "sample" with a multi-tick
+  duration); it now writes one table sample per frame, so the frame
+  count and duration a reader derives from the tables are the
+  stream's.
+- Fixed-ratio compressed sound with one-byte sample tables (version-1
+  descriptions not flagged `-2`) was read one byte per packet.
 
 ## [0.0.7](https://github.com/OxideAV/oxideav-mov/compare/v0.0.6...v0.0.7) - 2026-11-05
 

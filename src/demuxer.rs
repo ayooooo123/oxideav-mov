@@ -41,9 +41,9 @@ use crate::reference::{ReferenceMovie, parse_dref, parse_rdrf};
 use crate::sample_aux::{parse_saio, parse_saiz};
 use crate::sample_groups::{parse_csgp, parse_sbgp, parse_sgpd};
 use crate::sample_table::{
-    SampleEntry, SampleSizeSource, SampleTable, SubSampleInfo, parse_co64, parse_ctts, parse_padb,
-    parse_sdtp, parse_stco, parse_stdp, parse_stsc, parse_stsh, parse_stss, parse_stsz, parse_stts,
-    parse_stz2, parse_subs,
+    FramePacketing, SampleEntry, SampleSizeSource, SampleTable, SubSampleInfo, parse_co64,
+    parse_ctts, parse_padb, parse_sdtp, parse_stco, parse_stdp, parse_stsc, parse_stsh, parse_stss,
+    parse_stsz, parse_stts, parse_stz2, parse_subs,
 };
 use crate::sidx::{Sidx, parse_sidx};
 use crate::ssix::{Ssix, parse_ssix};
@@ -114,6 +114,9 @@ pub struct MovDemuxer {
     /// `moov`, indicating the file is laid out for streaming
     /// ("faststart").
     faststart: bool,
+    /// The top-level walk ended at an atom running past the end of
+    /// the input ([`MovDemuxer::is_truncated`]).
+    truncated: bool,
     /// Progressive Download Information Box (ISO/IEC 14496-12 §8.1.3)
     /// when the file's top-level carries a `pdin`. `None` for QTFF and
     /// for any ISO BMFF file that omits this optional box. Spec
@@ -205,6 +208,27 @@ pub struct MovDemuxer {
     samples: Vec<(u32, SampleEntry)>,
     /// Cursor into `samples` for the next packet to emit.
     next: usize,
+    /// A packet to emit before `samples[next]`: the tail of a sound
+    /// frame run a seek landed inside (see
+    /// [`MovDemuxer::set_sound_frames_per_packet`]).
+    head: Option<(u32, SampleEntry)>,
+    /// Per track: how its frame-counted sound table is cut into
+    /// packets, `None` for tracks emitted one table sample per packet.
+    packeting: Vec<Option<FramePacketing>>,
+    /// Per track: queue positions of its sync entries, ascending by
+    /// decode time — the seek index.
+    // Seeking is part of the registry `Demuxer` surface only.
+    #[cfg_attr(not(feature = "registry"), allow(dead_code))]
+    sync_index: Vec<Vec<u32>>,
+    /// Most uncompressed sound frames one packet carries.
+    sound_frames_per_packet: u32,
+    /// Input length at open (bounds the declared sample count),
+    /// refreshed when a sample read reaches past it.
+    total_len: u64,
+    /// Where the input stands after the last in-file sample read, when
+    /// nothing else has moved it: a sample starting there is read
+    /// without a seek.
+    input_pos: Option<u64>,
     /// When `true`, `next_packet()` applies each track's edit list to
     /// packet timing (QTFF pp. 46–48 / ISO/IEC 14496-12 §8.6.6):
     /// samples outside every edit are dropped and emitted timestamps
@@ -244,6 +268,11 @@ pub struct MovDemuxer {
     /// every read and seek.
     #[cfg(feature = "registry")]
     packet_metadata: PacketMetadata,
+    /// Per track, parallel to `edited_segments`: the media times at
+    /// which presentation starts or stops
+    /// ([`crate::edit::media_cut_points`]) — where a run of sound
+    /// frames is cut in the applied edit-list mode.
+    edit_cuts: Vec<Vec<u64>>,
     /// Per-track `trex` defaults from `moov/mvex` (ISO/IEC 14496-12
     /// §8.8.3). Empty for non-fragmented streams. Round 18 surfaces
     /// the parsed records so callers can inspect the per-track
@@ -630,14 +659,22 @@ impl MovDemuxer {
 
         // Top-level walk — accept arbitrary order, recognise the
         // common atoms, skip everything else.
+        let mut truncated = false;
         loop {
             let pos = input.stream_position()?;
             if pos >= total_len {
                 break;
             }
-            let hdr = match read_atom_header(input.as_mut())? {
-                Some(h) => h,
-                None => break,
+            let hdr = match read_atom_header(input.as_mut()) {
+                Ok(Some(h)) => h,
+                Ok(None) => break,
+                // A header cut short at the very end of a movie that
+                // is still being written (see below).
+                Err(_) if mvhd.is_some() && total_len - pos < 16 => {
+                    truncated = true;
+                    break;
+                }
+                Err(e) => return Err(e),
             };
             let body_end = hdr
                 .total_size
@@ -657,7 +694,19 @@ impl MovDemuxer {
             // declared size somehow slipped below `header_len` (the
             // size-floor check in `read_atom_header` already catches
             // this, but defence-in-depth is cheap).
+            //
+            // Once the movie atom has been read, though, an atom that
+            // runs past the end is the tail of a file still being
+            // written or downloaded — a `mdat` whose media has not all
+            // arrived, a fragment in progress. The movie read so far
+            // stands: the walk ends here, nothing of the incomplete
+            // atom is parsed or allocated, and a sample whose bytes
+            // are not there yet fails at its own read.
             if body_end > total_len {
+                if mvhd.is_some() {
+                    truncated = true;
+                    break;
+                }
                 return Err(Error::invalid(format!(
                     "MOV: top-level atom '{}' extends to byte {body_end} past end-of-file {total_len}",
                     hdr.type_str(),
@@ -1074,89 +1123,24 @@ impl MovDemuxer {
             }
         }
 
-        // Bound the flattened queue before materialising it. A forged
-        // sample-count field — the constant-size `stsz` count, `stts`
-        // run counts — is a free 32-bit integer with no byte-backed
-        // table behind it, so a kilobyte input can declare billions
-        // of samples; iterating them would allocate gigabytes (and
-        // burn minutes of CPU) before any per-sample read failed.
-        // Every in-file sample occupies at least one byte of this
-        // input, so `total_len` bounds any plausible total; keep a
-        // generous floor so a small reference movie whose samples
-        // live in external files (non-self `dref`) still opens.
-        //
-        // Sound tracks FFmpeg reads per chunk (`sound_chunks`) count
-        // their packets, not the 1-byte samples of their tables; they are
-        // counted here, from the tables, before any track's are built.
-        let max_samples = total_len.max(1 << 20);
-        let grouped: Vec<Option<u32>> = tracks.iter().map(crate::sound_chunks::grouped_count).collect();
-        let declared: u64 = tracks
-            .iter()
-            .zip(&grouped)
-            .map(|(t, g)| {
-                let table = match g {
-                    Some(n) => u64::from(*n),
-                    None => t.sample_table.sample_count() as u64,
-                };
-                table.saturating_add(t.fragment_samples.len() as u64)
-            })
-            .fold(0u64, u64::saturating_add);
-        if declared > max_samples {
-            return Err(Error::invalid(format!(
-                "MOV: sample tables declare {declared} samples but the \
-                 {total_len}-byte input cannot back them"
-            )));
-        }
-
-        // Flatten sample tables into a globally offset-sorted queue.
-        // For fragmented streams, the per-track stsz_count may be 0
-        // (an "init segment" with no in-moov samples) while
-        // `fragment_samples` carries the actual data; both sources
-        // contribute to the flat queue.
-        let mut samples: Vec<(u32, SampleEntry)> = Vec::new();
-        // FFmpeg's reading of simple edit lists (`audio_trim`), from each
-        // track's samples while they are still in decode order.
         #[cfg(feature = "registry")]
         let movie_timescale = mvhd.as_ref().map_or(0, |m| m.time_scale);
-        #[cfg(feature = "registry")]
-        let mut trims = std::collections::HashMap::new();
-        #[cfg(feature = "registry")]
-        let mut seek_trims = vec![None; tracks.len()];
-        for ((track_idx, t), grouped) in tracks.iter().enumerate().zip(grouped) {
-            let start = samples.len();
-            match grouped {
-                Some(total) => crate::sound_chunks::push_grouped(t, total, track_idx as u32, &mut samples),
-                None => {
-                    for sample in t.sample_table.iter_samples() {
-                        let s = sample?;
-                        samples.push((track_idx as u32, s));
-                    }
-                }
-            }
+        let queue = SampleQueue::build(
+            &tracks,
+            DEFAULT_SOUND_FRAMES_PER_PACKET,
+            total_len,
             #[cfg(feature = "registry")]
-            {
-                let codec = streams[track_idx].params.codec_id.as_str();
-                seek_trims[track_idx] = crate::audio_trim::audio_trims(
-                    t,
-                    track_idx as u32,
-                    codec,
-                    movie_timescale,
-                    grouped.is_some(),
-                    &samples[start..],
-                    &mut trims,
-                );
-            }
-            #[cfg(not(feature = "registry"))]
-            let _ = start;
-            for s in &t.fragment_samples {
-                samples.push((track_idx as u32, *s));
-            }
-        }
+            &streams,
+            #[cfg(feature = "registry")]
+            movie_timescale,
+        )?;
         #[cfg(feature = "registry")]
-        let shifts: Vec<i64> = tracks.iter().map(|t| crate::audio_trim::shift(t, movie_timescale)).collect();
-        samples.sort_by_key(|(_, s)| s.offset);
+        let shifts: Vec<i64> = tracks
+            .iter()
+            .map(|t| crate::audio_trim::shift(t, movie_timescale))
+            .collect();
         #[cfg(feature = "registry")]
-        fill_params_from_samples(&mut streams, &tracks, &samples, input.as_mut())?;
+        fill_params_from_samples(&mut streams, &tracks, &queue.samples, input.as_mut())?;
 
         // Touch the resolver to silence unused warnings on the
         // standalone build path.
@@ -1197,6 +1181,7 @@ impl MovDemuxer {
             reference_movies,
             compressed_movie_algorithm,
             faststart: seen_moov_before_mdat,
+            truncated,
             pdin: file_pdin,
             ctab: movie_ctab,
             clipping: movie_clipping,
@@ -1207,23 +1192,30 @@ impl MovDemuxer {
             prft: file_prft,
             pnot: file_pnot,
             file_uuids,
-            samples,
+            samples: queue.samples,
             next: 0,
+            head: None,
+            packeting: queue.packeting,
+            sync_index: queue.sync_index,
+            sound_frames_per_packet: DEFAULT_SOUND_FRAMES_PER_PACKET,
+            total_len,
+            input_pos: None,
             apply_edits: false,
             emit_never_presented: false,
             edited_segments: Vec::new(),
             #[cfg(feature = "registry")]
             ffmpeg_edits: false,
             #[cfg(feature = "registry")]
-            seek_pending: vec![false; seek_trims.len()],
+            seek_pending: vec![false; queue.seek_trims.len()],
             #[cfg(feature = "registry")]
             shifts,
             #[cfg(feature = "registry")]
-            trims,
+            trims: queue.trims,
             #[cfg(feature = "registry")]
-            seek_trims,
+            seek_trims: queue.seek_trims,
             #[cfg(feature = "registry")]
             packet_metadata: PacketMetadata::default(),
+            edit_cuts: Vec::new(),
             trex_defaults,
             mehd: mehd_box,
             leva: leva_box,
@@ -1243,6 +1235,15 @@ impl MovDemuxer {
     /// `fragment_sequence_numbers` directly.
     pub fn is_fragmented(&self) -> bool {
         !self.fragment_sequence_numbers.is_empty() || !self.trex_defaults.is_empty()
+    }
+
+    /// `true` when the input ends inside a top-level atom that
+    /// follows the movie atom — a file still being written or
+    /// downloaded (a `mdat` not yet complete, a fragment in progress)
+    /// or one cut short. Everything up to that atom was read; samples
+    /// whose bytes lie past the end fail at their own read.
+    pub fn is_truncated(&self) -> bool {
+        self.truncated
     }
 
     /// True when the file is laid out for streaming playback
@@ -1429,11 +1430,47 @@ impl MovDemuxer {
     /// the next sample. See [`MovDemuxer::sample_data_in_file`] /
     /// [`MovDemuxer::track_has_external_data`].
     pub fn read_next(&mut self) -> Result<(u32, SampleEntry, Vec<u8>)> {
-        if self.next >= self.samples.len() {
-            return Err(Error::Eof);
+        let (stream_idx, mut sample) = match self.head.take() {
+            Some(head) => head,
+            None => {
+                let Some(&entry) = self.samples.get(self.next) else {
+                    return Err(Error::Eof);
+                };
+                self.next += 1;
+                entry
+            }
+        };
+        // Applied edit lists: a run of sound frames is cut where
+        // presentation starts or stops, so every packet lies wholly
+        // inside or outside each edit and the edited stream is exact
+        // to the frame. The rest of the run is read next.
+        if self.apply_edits
+            && let Some(p) = self.packeting.get(stream_idx as usize).copied().flatten()
+            && let Some(cuts) = self.edit_cuts.get(stream_idx as usize)
+        {
+            let end = sample.dts + u64::from(sample.duration);
+            let first = cuts.partition_point(|&c| c <= sample.dts);
+            let keep = cuts[first..]
+                .iter()
+                .take_while(|&&c| c < end)
+                .map(|&c| {
+                    let into = (c - sample.dts) as u32;
+                    into - into % p.unit_samples
+                })
+                .find(|&k| k > 0);
+            if let Some(keep) = keep {
+                let keep_bytes = p.bytes_for(keep).min(u64::from(sample.size)) as u32;
+                let mut rest = sample;
+                rest.index += keep;
+                rest.dts += u64::from(keep);
+                rest.duration -= keep;
+                rest.offset += u64::from(keep_bytes);
+                rest.size -= keep_bytes;
+                self.head = Some((stream_idx, rest));
+                sample.duration = keep;
+                sample.size = keep_bytes;
+            }
         }
-        let (stream_idx, sample) = self.samples[self.next];
-        self.next += 1;
         if !self.sample_data_in_file(stream_idx as usize, &sample) {
             let dri = self.tracks[stream_idx as usize]
                 .sample_descriptions
@@ -1551,7 +1588,38 @@ impl MovDemuxer {
     /// instead of pre-allocating the declared amount up front. Errors
     /// with `Error::invalid` naming `what` on a short read.
     fn read_exact_bounded(&mut self, offset: u64, size: u64, what: &str) -> Result<Vec<u8>> {
-        read_exact_bounded_from(self.input.as_mut(), offset, size, what)
+        let end = offset.checked_add(size);
+        if end.is_none_or(|e| e > self.total_len) {
+            // Past the end as measured at open: the input may have
+            // grown since (a movie still being written).
+            self.input_pos = None;
+            self.total_len = self.input.seek(SeekFrom::End(0))?;
+        }
+        let Some(end) = end.filter(|&e| e <= self.total_len) else {
+            // The declared bytes are not there: fail without
+            // allocating for them.
+            return Err(Error::invalid(format!(
+                "MOV: {what} truncated: declared {size} bytes, {} available",
+                self.total_len.saturating_sub(offset)
+            )));
+        };
+        // The declared size is backed by the input, so one exact
+        // allocation and one read serve the sample; consecutive
+        // samples need no seek between them.
+        if self.input_pos != Some(offset) {
+            self.input.seek(SeekFrom::Start(offset))?;
+        }
+        self.input_pos = None;
+        let mut buf = Vec::with_capacity(size as usize);
+        (&mut *self.input).take(size).read_to_end(&mut buf)?;
+        if (buf.len() as u64) < size {
+            return Err(Error::invalid(format!(
+                "MOV: {what} truncated: declared {size} bytes, {} available",
+                buf.len()
+            )));
+        }
+        self.input_pos = Some(end);
+        Ok(buf)
     }
 
     /// Whether a sample's media bytes live in **this** file: its
@@ -1606,7 +1674,67 @@ impl MovDemuxer {
 
     /// Whether more samples are available.
     pub fn remaining(&self) -> usize {
-        self.samples.len().saturating_sub(self.next)
+        self.samples.len().saturating_sub(self.next) + usize::from(self.head.is_some())
+    }
+
+    /// Most uncompressed sound frames one packet carries (default
+    /// [`DEFAULT_SOUND_FRAMES_PER_PACKET`]).
+    pub fn sound_frames_per_packet(&self) -> u32 {
+        self.sound_frames_per_packet
+    }
+
+    /// Set how many uncompressed sound frames one packet carries and
+    /// rewind to the first packet.
+    ///
+    /// A QuickTime sound track of uncompressed (or fixed-ratio
+    /// compressed, Compression ID not `-2`) audio has a sample table
+    /// that counts **audio frames**: one constant sample size, one
+    /// tick per sample (QTFF 2012-08-14 pp. 179 – 180). Such a track
+    /// is read chunk by chunk as packets of up to `frames` frames
+    /// rather than one packet per frame, so an hour of 48 kHz sound
+    /// costs a queue entry per packet instead of 172.8 million. A
+    /// packet's `pts` / `dts` are its first frame's and its duration
+    /// is its frame count; packets never straddle a chunk, and a seek
+    /// still lands on the exact frame asked for (the first packet
+    /// after it is then the shorter rest of its run). `frames = 1`
+    /// restores one frame per packet. Fixed-ratio compressed sound is
+    /// always cut at whole compressed frames (the version-1
+    /// `samplesPerPacket`). `0` is read as 1.
+    ///
+    /// Tracks whose tables do not have that shape — variable sizes,
+    /// redefined (`-2`) tables, fragments — keep one table sample per
+    /// packet.
+    pub fn set_sound_frames_per_packet(&mut self, frames: u32) -> Result<()> {
+        let frames = frames.max(1);
+        let queue = SampleQueue::build(
+            &self.tracks,
+            frames,
+            self.total_len,
+            #[cfg(feature = "registry")]
+            &self.streams,
+            #[cfg(feature = "registry")]
+            self.mvhd.as_ref().map_or(0, |m| m.time_scale),
+        )?;
+        self.samples = queue.samples;
+        self.packeting = queue.packeting;
+        self.sync_index = queue.sync_index;
+        #[cfg(feature = "registry")]
+        {
+            self.trims = queue.trims;
+            self.seek_trims = queue.seek_trims;
+            self.seek_pending = vec![false; self.seek_trims.len()];
+        }
+        self.sound_frames_per_packet = frames;
+        self.next = 0;
+        self.head = None;
+        Ok(())
+    }
+
+    /// How track `track_index`'s frame-counted sound table is cut into
+    /// packets; `None` for a track emitted one table sample per
+    /// packet.
+    pub fn sound_packeting(&self, track_index: usize) -> Option<FramePacketing> {
+        self.packeting.get(track_index).copied().flatten()
     }
 
     /// Map a media-timescale presentation timestamp on `track_index`
@@ -1714,6 +1842,14 @@ impl MovDemuxer {
                 .tracks
                 .iter()
                 .map(|t| t.edit_segments(mvhd.time_scale, Some(mvhd.duration)))
+                .collect();
+            self.edit_cuts = self
+                .tracks
+                .iter()
+                .zip(&self.edited_segments)
+                .map(|(t, segs)| {
+                    crate::edit::media_cut_points(segs, mvhd.time_scale, t.mdhd.time_scale)
+                })
                 .collect();
         }
         self.apply_edits = enable;
@@ -2553,6 +2689,7 @@ impl MovDemuxer {
             // A timecode sample is 4 bytes; anything shorter is malformed.
             _ => return Ok(None),
         };
+        self.input_pos = None;
         self.input.seek(SeekFrom::Start(offset))?;
         let mut buf = vec![0u8; size];
         self.input.read_exact(&mut buf)?;
@@ -2619,6 +2756,18 @@ impl MovDemuxer {
             .get(track_index)?
             .sample_table
             .chunk_byte_extent(chunk_1based)
+    }
+
+    /// The partial sync samples of `track_index` — 1-based sample
+    /// numbers, ascending — from its QuickTime `stps` atom (QTFF
+    /// 2012-08-14 pp. 108 – 109). They "are not full sync samples":
+    /// their packets carry no keyframe flag and a seek does not land
+    /// on them. Empty for a track without the atom or an index out of
+    /// range.
+    pub fn partial_sync_samples(&self, track_index: usize) -> &[u32] {
+        self.tracks
+            .get(track_index)
+            .map_or(&[], |t| &t.sample_table.stps)
     }
 
     /// Look up the alternative sync sample for a shadowed sample via the
@@ -2776,7 +2925,7 @@ impl MovDemuxer {
         // right after it) may itself be dropped by the edit list, so
         // report the edited dts of the first post-seek sample of this
         // stream that the applied mode will actually emit.
-        for (sidx, s) in &self.samples[self.next..] {
+        for (sidx, s) in self.head.iter().chain(&self.samples[self.next..]) {
             if *sidx != stream_index {
                 continue;
             }
@@ -2894,6 +3043,7 @@ impl MovDemuxer {
     /// wrapper).
     #[cfg(feature = "registry")]
     fn seek_media_impl(&mut self, stream_index: u32, pts: i64) -> Result<i64> {
+        self.head = None;
         // 1. Range + media-type gate.
         let idx = stream_index as usize;
         let track = self.tracks.get(idx).ok_or_else(|| {
@@ -2917,55 +3067,44 @@ impl MovDemuxer {
             return self.seek_to_fragmented(stream_index, pts);
         }
 
-        // 3. Walk the flattened sample queue, filtering by stream.
-        //    Find the largest sync sample whose `dts <= pts`. The
-        //    queue is already sorted by file offset, but per-track
-        //    sample-index ordering matches decode order (chunks lay
-        //    out samples sequentially), so the first such match per
-        //    track also has monotonically increasing dts.
-        //
-        //    Past-end: when no sync sample has `dts <= pts`, fall
-        //    back to the first sync sample in the track (typically
-        //    sample 0). Past-start: when `pts` is negative or
-        //    smaller than the first sample's dts, the first matching
-        //    keyframe is still the best landing.
+        // 3. The track's sync entries, ascending by decode time: land
+        //    on the last one at or before the target (among equal
+        //    decode times, the one latest in the queue). When none is
+        //    — a target before the first sync sample — land on the
+        //    earliest sync entry.
         let target_dts: i64 = pts.max(0);
-        let mut best_cursor: Option<usize> = None;
-        let mut best_dts: i64 = i64::MIN;
-        for (i, (sidx, s)) in self.samples.iter().enumerate() {
-            if *sidx != stream_index {
-                continue;
-            }
-            if !s.keyframe {
-                continue;
-            }
-            let s_dts = s.dts as i64;
-            if s_dts <= target_dts && s_dts >= best_dts {
-                best_cursor = Some(i);
-                best_dts = s_dts;
-            }
-        }
-        if best_cursor.is_none() {
-            // No keyframe at-or-before target. Land on the *first*
-            // keyframe of this stream (the spec guarantees sample 0
-            // is implicitly a sync sample whenever `stss` is empty;
-            // when `stss` is populated, the first listed entry is
-            // sample 1).
-            for (i, (sidx, s)) in self.samples.iter().enumerate() {
-                if *sidx == stream_index && s.keyframe {
-                    best_cursor = Some(i);
-                    best_dts = s.dts as i64;
-                    break;
-                }
-            }
-        }
-        let cursor = best_cursor.ok_or_else(|| {
+        let sync = &self.sync_index[idx];
+        let after = sync.partition_point(|&p| self.samples[p as usize].1.dts as i64 <= target_dts);
+        let cursor = *sync.get(after.saturating_sub(1)).ok_or_else(|| {
             Error::unsupported(format!(
                 "MOV: stream {stream_index} has no sync samples to seek to"
             ))
-        })?;
+        })? as usize;
+        let entry = self.samples[cursor].1;
         self.next = cursor;
-        Ok(best_dts)
+        // 4. A frame-counted sound run holds many sync frames: start
+        //    at the exact frame asked for (rounded down to a whole
+        //    compressed frame), emitting the rest of the run first.
+        if let Some(p) = self.packeting[idx] {
+            let into = u64::try_from(target_dts)
+                .unwrap_or(0)
+                .saturating_sub(entry.dts)
+                .min(u64::from(entry.duration.saturating_sub(1))) as u32;
+            let skip = into - into % p.unit_samples;
+            let skip_bytes = p.bytes_for(skip);
+            if skip > 0 && skip_bytes < u64::from(entry.size) {
+                let mut rest = entry;
+                rest.index += skip;
+                rest.dts += u64::from(skip);
+                rest.duration -= skip;
+                rest.offset += skip_bytes;
+                rest.size -= skip_bytes as u32;
+                self.head = Some((stream_index, rest));
+                self.next = cursor + 1;
+                return Ok(rest.dts as i64);
+            }
+        }
+        Ok(entry.dts as i64)
     }
 
     /// Fragmented-MP4 seek path — companion to [`Self::seek_to_impl`]
@@ -3113,6 +3252,277 @@ impl MovDemuxer {
         })?;
         self.next = cursor;
         Ok(landed)
+    }
+}
+
+/// The colour signal a `colr` atom states. An `nclx` record (ISO/IEC
+/// 14496-12 §12.1.5) carries the H.273 code points and the full-range
+/// flag. The QuickTime `nclc` record (QTFF 2012-08-14 pp. 162 – 167)
+/// indexes its own tables — primaries 1 / 5 / 6, transfer 1 / 7,
+/// matrix 1 / 6 / 7, 2 for unspecified — whose entries are the
+/// systems H.273 gives the same numbers, and says nothing of the
+/// range. ICC and other records, and indices past eight bits, state
+/// no code points.
+#[cfg(feature = "registry")]
+fn color_signal_for(
+    colr: &crate::media_meta::ColorParameters,
+) -> Option<oxideav_core::ColorSignal> {
+    use crate::media_meta::ColorParametersKind;
+    use oxideav_core::{
+        ColorPrimaries, ColorRange, ColorSignal, MatrixCoefficients, TransferCharacteristics,
+    };
+    let (primaries, transfer, matrix, range) = match colr.kind {
+        ColorParametersKind::Nclc {
+            primaries,
+            transfer,
+            matrix,
+        } => (primaries, transfer, matrix, ColorRange::Unspecified),
+        ColorParametersKind::Nclx {
+            primaries,
+            transfer,
+            matrix,
+            full_range,
+        } => {
+            let range = if full_range {
+                ColorRange::Full
+            } else {
+                ColorRange::Limited
+            };
+            (primaries, transfer, matrix, range)
+        }
+        _ => return None,
+    };
+    Some(ColorSignal::new(
+        range,
+        ColorPrimaries(u8::try_from(primaries).ok()?),
+        TransferCharacteristics(u8::try_from(transfer).ok()?),
+        MatrixCoefficients(u8::try_from(matrix).ok()?),
+    ))
+}
+
+/// A track's language: the `elng` extended language tag (ISO/IEC
+/// 14496-12 §8.4.6 — it "overrides" the media header's) when present,
+/// else the ISO 639-2/T code packed in `mdhd.language`. `None` for
+/// the undetermined code `und` and for a Macintosh language code.
+#[cfg(feature = "registry")]
+fn track_language(track: &Track) -> Option<String> {
+    if let Some(tag) = track.extended_language.as_deref().filter(|t| !t.is_empty()) {
+        return Some(tag.to_string());
+    }
+    let tag = crate::user_data::iso_language_tag(track.mdhd.language)?;
+    (&tag != b"und").then(|| String::from_utf8_lossy(&tag).into_owned())
+}
+
+/// Default for [`MovDemuxer::set_sound_frames_per_packet`].
+pub const DEFAULT_SOUND_FRAMES_PER_PACKET: u32 = 1024;
+
+/// How a sound track's frame-counted sample table is cut into
+/// packets, or `None` when the track is emitted one table sample per
+/// packet.
+///
+/// The table must have the original QuickTime sound shape
+/// ([`SampleTable::is_frame_counted`]) and no version-1 sample
+/// description may carry Compression ID `-2` (QTFF 2012-08-14 p. 180: only then are
+/// the tables redefined so that "a frame of compressed audio is
+/// treated as a single media sample"). The bytes of a table sample:
+///
+/// * a constant `stsz` size other than 1 is taken as written (the
+///   byte size of one frame);
+/// * a constant size of 1 is the "individual uncompressed audio
+///   samples, each one byte in size" convention, converted through
+///   the description — the version-2 constant bytes / frames per
+///   packet, the version-1 `bytesPerFrame` per `samplesPerPacket`
+///   ("historically … not always reliable", hence the `bytesPerPacket`
+///   × channels fallback), else channels × the sample width for the
+///   version-0 formats.
+fn frame_packeting_for(track: &Track, frames_per_packet: u32) -> Option<FramePacketing> {
+    let table = &track.sample_table;
+    if !track.is_audio() || !track.fragment_samples.is_empty() || !table.is_frame_counted() {
+        return None;
+    }
+    let size = table.stsz_default_size?;
+    let mut unit: Option<(u32, u32)> = None;
+    for desc in &track.sample_descriptions {
+        // Version 1 with Compression ID -2 (version 2 holds the constant
+        // -2 in that position for every format).
+        if desc.is_vbr() {
+            return None;
+        }
+        let channels = u32::from(desc.channels.max(1));
+        let this = if let Some(fixed) = crate::sound_chunks::fixed_frame_unit(desc) {
+            fixed
+        } else if size != 1 {
+            (1, size)
+        } else if let Some(v2) = desc.sound_v2 {
+            if v2.const_bytes_per_audio_packet == 0 || v2.const_lpcm_frames_per_audio_packet == 0 {
+                (1, crate::sound_chunks::pcm_frame_bytes(desc).unwrap_or(1))
+            } else {
+                (
+                    v2.const_lpcm_frames_per_audio_packet,
+                    v2.const_bytes_per_audio_packet,
+                )
+            }
+        } else if let Some(v1) = desc.sound_v1.filter(|v| v.samples_per_packet != 0) {
+            let bytes = if v1.bytes_per_frame != 0 {
+                v1.bytes_per_frame
+            } else {
+                v1.bytes_per_packet.checked_mul(channels)?
+            };
+            if bytes == 0 {
+                (1, 1)
+            } else {
+                (v1.samples_per_packet, bytes)
+            }
+        } else if let Some(bytes) = crate::sound_chunks::pcm_frame_bytes(desc) {
+            (1, bytes)
+        } else {
+            return None;
+        };
+        if unit.is_some_and(|u| u != this) {
+            return None;
+        }
+        unit = Some(this);
+    }
+    let (unit_samples, unit_bytes) = unit?;
+    let per_packet = if unit_samples == 1 {
+        frames_per_packet
+    } else {
+        unit_samples
+    };
+    Some(FramePacketing::new(unit_samples, unit_bytes, per_packet))
+}
+
+/// The flattened packet queue of a movie and its per-track indexes.
+struct SampleQueue {
+    samples: Vec<(u32, SampleEntry)>,
+    packeting: Vec<Option<FramePacketing>>,
+    sync_index: Vec<Vec<u32>>,
+    #[cfg(feature = "registry")]
+    trims: std::collections::HashMap<(u32, u32), crate::audio_trim::Trim>,
+    #[cfg(feature = "registry")]
+    seek_trims: Vec<Option<crate::audio_trim::SeekTrim>>,
+}
+
+impl SampleQueue {
+    /// Flatten every track's sample table (and fragment runs) into a
+    /// globally offset-sorted queue.
+    fn build(
+        tracks: &[Track],
+        frames_per_packet: u32,
+        total_len: u64,
+        #[cfg(feature = "registry")] streams: &[StreamInfo],
+        #[cfg(feature = "registry")] movie_timescale: u32,
+    ) -> Result<Self> {
+        let packeting: Vec<Option<FramePacketing>> = tracks
+            .iter()
+            .map(|t| frame_packeting_for(t, frames_per_packet))
+            .collect();
+        // Bound the queue before materialising it. A forged sample
+        // count — the constant-size `stsz` count, `stts` run counts —
+        // is a free 32-bit integer with no byte-backed table behind
+        // it, so a kilobyte input can declare billions of samples;
+        // iterating them would allocate gigabytes (and burn minutes
+        // of CPU) before any per-sample read failed. Every in-file
+        // sample occupies at least one byte of this input, so
+        // `total_len` bounds any plausible total; keep a generous
+        // floor so a small reference movie whose samples live in
+        // external files (non-self `dref`) still opens. A
+        // frame-counted sound track costs one entry per packet: at
+        // most one per `samples_per_packet` samples plus one per
+        // (byte-backed) chunk.
+        let declared: u64 = tracks
+            .iter()
+            .zip(&packeting)
+            .map(|(t, p)| {
+                let count = u64::from(t.sample_table.sample_count());
+                let entries = match p {
+                    Some(p) => {
+                        count / u64::from(p.samples_per_packet)
+                            + t.sample_table.chunk_offsets.len() as u64
+                    }
+                    None => count,
+                };
+                entries.saturating_add(t.fragment_samples.len() as u64)
+            })
+            .fold(0u64, u64::saturating_add);
+        let max_samples = total_len.max(1 << 20);
+        if declared > max_samples {
+            return Err(Error::invalid(format!(
+                "MOV: sample tables declare {declared} samples but the \
+                 {total_len}-byte input cannot back them"
+            )));
+        }
+
+        // For fragmented streams, the per-track stsz_count may be 0
+        // (an "init segment" with no in-moov samples) while
+        // `fragment_samples` carries the actual data; both sources
+        // contribute to the flat queue.
+        let mut samples: Vec<(u32, SampleEntry)> =
+            Vec::with_capacity(declared.min(1 << 22) as usize);
+        #[cfg(feature = "registry")]
+        let mut trims = std::collections::HashMap::new();
+        #[cfg(feature = "registry")]
+        let mut seek_trims = vec![None; tracks.len()];
+        for (track_idx, (t, p)) in tracks.iter().zip(&packeting).enumerate() {
+            let start = samples.len();
+            let track_u32 = track_idx as u32;
+            match p {
+                Some(p) => {
+                    for run in t.sample_table.iter_frame_packets(*p) {
+                        samples.push((track_u32, run?));
+                    }
+                }
+                None => {
+                    for sample in t.sample_table.iter_samples() {
+                        samples.push((track_u32, sample?));
+                    }
+                }
+            }
+            #[cfg(feature = "registry")]
+            {
+                let codec = streams[track_idx].params.codec_id.as_str();
+                seek_trims[track_idx] = crate::audio_trim::audio_trims(
+                    t,
+                    track_u32,
+                    codec,
+                    movie_timescale,
+                    p.is_some(),
+                    &samples[start..],
+                    &mut trims,
+                );
+            }
+            #[cfg(not(feature = "registry"))]
+            let _ = start;
+            samples.extend(t.fragment_samples.iter().map(|s| (track_u32, *s)));
+        }
+        // Stable: a track laid out in decode order stays in it.
+        if !samples.is_sorted_by_key(|(_, s)| s.offset) {
+            samples.sort_by_key(|(_, s)| s.offset);
+        }
+
+        let mut sync_index: Vec<Vec<u32>> = vec![Vec::new(); tracks.len()];
+        for (pos, (track_idx, s)) in samples.iter().enumerate() {
+            if s.keyframe
+                && let Ok(pos) = u32::try_from(pos)
+            {
+                sync_index[*track_idx as usize].push(pos);
+            }
+        }
+        for index in &mut sync_index {
+            let key = |&p: &u32| (samples[p as usize].1.dts as i64, p);
+            if !index.is_sorted_by_key(key) {
+                index.sort_by_key(key);
+            }
+        }
+        Ok(Self {
+            samples,
+            packeting,
+            sync_index,
+            #[cfg(feature = "registry")]
+            trims,
+            #[cfg(feature = "registry")]
+            seek_trims,
+        })
     }
 }
 
@@ -3560,7 +3970,11 @@ fn build_streams(tracks: &[Track], resolver: &dyn CodecResolver) -> Vec<StreamIn
                 if desc.height != 0 {
                     params.height = Some(desc.height as u32);
                 }
+                if let Some(signal) = desc.colr.as_ref().and_then(color_signal_for) {
+                    params.color_signal = signal;
+                }
             }
+            params.language = track_language(t);
             // The decoder configuration is the codec's configuration
             // record (`avcC` / `hvcC` / `av1C` / `vpcC` / esds DSI /
             // `dOps` / `dfLa` / `alac` / `dac3` / `dec3`, directly or
@@ -3738,6 +4152,21 @@ fn fill_params_from_samples(
     input: &mut dyn ReadSeek,
 ) -> Result<()> {
     for (i, (stream, t)) in streams.iter_mut().zip(tracks).enumerate() {
+        // A fragmented movie's `mdhd` duration covers the samples of
+        // the `moov` only (ISO/IEC 14496-12 §8.8.1 — none, for an
+        // empty init segment): the stream runs to the end of its last
+        // fragment sample.
+        let fragments_end = t
+            .fragment_samples
+            .iter()
+            .map(|s| s.dts.saturating_add(u64::from(s.duration)))
+            .max()
+            .and_then(|end| i64::try_from(end).ok());
+        if let Some(end) = fragments_end
+            && stream.duration.is_none_or(|d| d < end)
+        {
+            stream.duration = Some(end);
+        }
         if !t.is_video() {
             continue;
         }
@@ -3942,6 +4371,14 @@ fn parse_moov<R: Read + Seek + ?Sized>(
             t if t == &UDTA => {
                 let body = read_payload(r, child)?;
                 *user_data = parse_udta(&body)?;
+                // A QuickTime Metadata atom filed in the user data
+                // list; a `meta` directly in `moov` takes precedence.
+                if qt_meta.is_none()
+                    && let Some(m) = qt_metadata_in_udta(&body)
+                {
+                    *meta = m.to_key_values();
+                    *qt_meta = Some(m);
+                }
             }
             t if t == &RMRA => {
                 *reference_movies = parse_rmra(r, child)?;
@@ -4142,6 +4579,12 @@ fn parse_trak<R: Read + Seek + ?Sized>(r: &mut R, hdr: &AtomHeader) -> Result<Tr
             t if t == &UDTA => {
                 let body = read_payload(r, child)?;
                 track.user_data = parse_udta(&body)?;
+                if track.qt_metadata.is_none()
+                    && let Some(m) = qt_metadata_in_udta(&body)
+                {
+                    track.meta = m.to_key_values();
+                    track.qt_metadata = Some(m);
+                }
                 // ISO/IEC 14496-12 §8.10.3 — `tsel` (Track Selection
                 // box) lives inside track-level udta. We re-walk the
                 // same buffer once to extract it as a typed surface
@@ -4261,6 +4704,27 @@ fn parse_meta_atom<R: Read + Seek + ?Sized>(
     let body = read_payload(r, hdr)?;
     let m = parse_qt_metadata(&body)?;
     Ok(m.is_quicktime_shape().then_some(m))
+}
+
+/// The QuickTime Metadata atom (`hdlr` `mdta` + `keys` + `ilst`,
+/// QTFF 2012 pp. 129 – 143) filed as a `meta` entry of a user data
+/// list — where some writers put it instead of directly in `moov` /
+/// `trak`. `None` when the list has no such entry or it is not
+/// QuickTime-shaped; a malformed entry is skipped, not an error.
+fn qt_metadata_in_udta(udta: &[u8]) -> Option<QtMetadata> {
+    let mut at = 0usize;
+    while let Some(head) = udta.get(at..at + 8) {
+        let size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+        if size < 8 || size > udta.len() - at {
+            return None;
+        }
+        if &head[4..] == b"meta" {
+            let m = parse_qt_metadata(&udta[at + 8..at + size]).ok()?;
+            return m.is_quicktime_shape().then_some(m);
+        }
+        at += size;
+    }
+    None
 }
 
 fn parse_mdia<R: Read + Seek + ?Sized>(
@@ -4495,6 +4959,10 @@ fn parse_stbl<R: Read + Seek + ?Sized>(
             t if t == &STSS => {
                 let body = read_payload(r, child)?;
                 table.stss = parse_stss(&body)?;
+            }
+            t if t == &crate::atom::STPS => {
+                let body = read_payload(r, child)?;
+                table.stps = crate::sample_table::parse_stps(&body)?;
             }
             t if t == &STSH => {
                 let body = read_payload(r, child)?;
@@ -4743,7 +5211,27 @@ impl Demuxer for MovDemuxer {
         if m.time_scale == 0 {
             return None;
         }
-        Some((m.duration as i128 * 1_000_000 / m.time_scale as i128) as i64)
+        let movie = (m.duration as i128 * 1_000_000 / m.time_scale as i128) as i64;
+        if !self.is_fragmented() {
+            return Some(movie);
+        }
+        // Fragmented: the movie header counts the `moov` samples
+        // only. The `mehd` states the whole presentation when the
+        // writer knew it (§8.8.2); else the longest stream decides.
+        let mehd = self
+            .mehd
+            .as_ref()
+            .map(|h| (h.fragment_duration as i128 * 1_000_000 / m.time_scale as i128) as i64);
+        let streams = self
+            .streams
+            .iter()
+            .filter_map(|s| {
+                let (num, den) = (s.time_base.num() as i128, s.time_base.den() as i128);
+                let ticks = s.duration.filter(|_| den > 0)? as i128;
+                Some((ticks * num * 1_000_000 / den) as i64)
+            })
+            .max();
+        Some(movie.max(mehd.unwrap_or(0)).max(streams.unwrap_or(0)))
     }
 
     /// Seek to the nearest sync sample at or before `pts` for

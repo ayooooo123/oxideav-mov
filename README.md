@@ -44,6 +44,11 @@ Decoding stays in codec crates: this crate calls
   last aside) has the same duration; uncompressed-audio
   `sample_format` from the sound description (`raw ` / `twos` / `sowt`
   / `in24` / `in32` / `fl32` / `fl64`, version-2 `lpcm` flags).
+- Stream metadata: `language` is the `elng` extended tag when present,
+  else the `mdhd` packed ISO 639-2/T code (`und` and Macintosh codes
+  stay unset); a video stream's `color_signal` is the `colr` record —
+  `nclx` code points and range, or the QuickTime `nclc` indices with
+  the range left open. The registry muxer writes both back.
 - Audio stream parameters come from the source the format makes
   authoritative: PCM codec ids (`pcm_s24le`, `pcm_f32be`, …) from the
   format code, version-1 / version-2 fields and the `wave` byte-order
@@ -53,8 +58,21 @@ Decoding stays in codec crates: this crate calls
   predefined layout tags as `channel_layout`. The registry muxer
   writes the same facts back (`lpcm` version 2 for wide / little-endian
   / multichannel PCM, `chan` atoms).
+- Frame-counted sound (QTFF 2012-08-14 pp. 179 – 180): a sound track
+  whose sample table counts audio frames — one constant sample size,
+  one tick per sample, no version-1 Compression ID `-2` — is read chunk
+  by chunk in packets of up to 1024 frames
+  (`set_sound_frames_per_packet`; `1` gives one frame per packet), so
+  an hour of 48 kHz PCM is 168 750 queue entries, not 172.8 million.
+  The one-byte-per-sample tables of fixed-ratio compressed sound are
+  turned into bytes by the version-1 `samplesPerPacket` /
+  `bytesPerFrame` fields (version 0: channels × sample width) and cut
+  at whole compressed frames. Redefined (`-2`) tables, variable sizes
+  and fragments keep one table sample per packet.
 - Sample tables: `stsd`, `stts`, `stsc`, `stsz` / `stz2` (compact),
-  `stco` / `co64`, `stss`, `stsh` (shadow sync), `sdtp`, `stdp`,
+  `stco` / `co64`, `stss`, `stps` (QuickTime partial sync samples —
+  not full sync samples: no keyframe flag, no seek landing), `stsh`
+  (shadow sync), `sdtp`, `stdp`,
   `padb`, `subs` (sub-samples), `saiz` / `saio` (sample-aux), and
   sample groups (`sbgp` / `sgpd` v0/v1/v2 plus the compact `csgp`)
   with typed per-sample lookups for every standardized §10 grouping
@@ -83,7 +101,9 @@ Decoding stays in codec crates: this crate calls
   timestamps move onto the edited presentation timeline (still in the
   stream's media timescale), rate-N segments scale spacing and
   durations, dwells stretch their held sample, and a mid-sample trim
-  clamps the final duration. Per-sample mapping surfaces via
+  clamps the final duration. A frame-counted sound run is cut at
+  every edit boundary first, so edited uncompressed sound is exact to
+  the frame. Per-sample mapping surfaces via
   `edited_timing_for` / `edit::edited_timing_for_sample`
   (`EditedTiming { pts, dts, duration }`), validated against an
   ffprobe black-box oracle. Opt-in `emit_never_presented(true)` keeps
@@ -120,7 +140,13 @@ Decoding stays in codec crates: this crate calls
   resolves a media track's governing timecode through its `tref/tmcd`
   reference. `TimecodeRecord::to_frames` / `from_frames` give
   non-drop-frame conversions (drop-frame absolute counts are out of
-  scope — the SMPTE-12M skip rule is outside the QTFF spec).
+  scope — the SMPTE-12M skip rule is outside the QTFF spec). QTFF
+  p. 192 can be read two ways — the 32-bit sample *is* the packed
+  record, or it is the frame number the record is calculated from, and
+  files of both kinds exist: `StartTimecode::frame_number()` /
+  `timecode()` take a record within a timecode's limits (minutes and
+  seconds below 60, frames below the frame rate) as packed and
+  anything else as a frame number.
 - QuickTime Text Sample Description (`text` format inside `stsd` on a
   classic `text`-handler track, QTFF pp. 108–110): the display config of
   a QuickTime text track is decoded into a typed `TextSampleDescription`
@@ -251,9 +277,13 @@ Decoding stays in codec crates: this crate calls
 
 ## Seek
 
-`MovDemuxer::seek_to(stream, pts)` walks the per-track sample queue,
-snaps to the largest sync (`stss`) sample at-or-before the target DTS,
+`MovDemuxer::seek_to(stream, pts)` binary-searches the track's sync
+index for the largest sync (`stss`) sample at-or-before the target DTS
 and resets the cursor so the next `next_packet()` re-emits from there.
+On a frame-counted sound track every frame is a sync sample: the seek
+lands on the exact frame asked for (a whole compressed frame for
+fixed-ratio sound), and the first packet is the rest of that frame's
+run.
 Fragmented files use `tfra` when present. With `apply_edit_lists(true)`
 the input is an edited-timeline timestamp (resolved back to media time
 via the edit list, clamping out-of-presentation targets) and the return
@@ -275,9 +305,24 @@ classified by the demuxer's `is_faststart()`) and `ChunkStrategy`
 QTFF p. 358 time-ordered interleave with run-length `stsc` and one
 `stco`/`co64` entry per chunk). The registry write path is wired too:
 `ContainerRegistry::open_muxer("mov", …)` returns a `Muxer`-trait
-adapter that buffers packets, recovers durations from decode-time
+adapter that **streams**: `write_header` lays down `ftyp`, a `wide`
+placeholder and the `mdat` header, every `write_packet` appends its
+payload (in 256 KiB blocks) and keeps only a table row, and
+`write_trailer` patches the `mdat` size — widening the header over the
+`wide` atom past 4 GiB (QTFF 2012-08-14 p. 22), with `co64` offsets —
+and appends the `moov`. Memory is a row per packet whatever the movie's
+size; media is interleaved in arrival order, one chunk per run of a
+stream's packets. Each track's edit list is derived from the packet
+timestamps — an empty edit for a stream that starts late, a segment
+entering the media at its first presented instant, past decode-only
+(`discard`-flagged) leading packets and the reordering delay — so a
+movie read with `apply_edit_lists(true)` + `emit_never_presented(true)`
+and written back presents exactly as before. It recovers durations from decode-time
 deltas and `ctts` offsets from pts − dts, and maps codec identities to
-case-correct QTFF sample-description FourCCs. Per-sample composition offsets (`MuxSample.composition_offset`,
+case-correct QTFF sample-description FourCCs. The direct API has the
+same facility: write the payload yourself, declare it with
+`set_written_media(track_id, locations)` and take the `moov` from
+`encode_movie_resource()`. Per-sample composition offsets (`MuxSample.composition_offset`,
 PTS − DTS) emit a `ctts` Composition Time to Sample Box (§8.6.1.3):
 omitted when every offset is zero, version 0 for an all-non-negative
 track, auto-promoted to version 1 (signed `int(32)`) the moment any
@@ -532,6 +577,10 @@ and satisfies the demuxer's `cslg`/`ctts` cross-validation.
   safe. Both forms round-trip onto the same per-sample sizes; the
   read-side `MovDemuxer::sample_size_source` reports which box (and the
   `stz2` `field_size`) carried them.
+- `set_partial_sync_samples(track_id, &[u32])` writes the QuickTime
+  partial sync sample atom (`stps`, QTFF 2012-08-14 pp. 108 – 109)
+  after the sync sample table; a number naming a sync sample is
+  refused ("they should not also be listed in the sync sample atom").
 - Per-sample auxiliary sample-table boxes (`stbl` scope, written after
   the chunk-offset table): `set_sample_dependencies(track_id,
   &[SdtpEntry])` writes the Independent and Disposable Samples Box
@@ -592,6 +641,15 @@ and satisfies the demuxer's `cslg`/`ctts` cross-validation.
   (`TrackGroupTypeEntry::msrc(id)` for the base-spec source group).
   `to_body_bytes` / `to_framed_atom` invert `parse_track_group_type` /
   `parse_trgr`; round-trips onto `Track::track_groups`.
+- `set_sound_frame_size(track_id, bytes_per_frame)` writes a
+  **frame-counted** sound track: each `MuxSample` is a run of whole
+  audio frames, the `stsz` states the constant frame size and the total
+  frame count, the `stts` one tick per frame, and the chunk tables
+  count frames — how uncompressed sound is stored. The registry muxer
+  does this for every PCM flavour and `ulaw` / `alaw` whatever the
+  packet sizes it is fed (a frame split across packets is rejoined); a
+  black-box reader decodes all fourteen flavours bit-exactly at 1 / 2 /
+  6 channels and 8 – 96 kHz. Not written on the fragmented path.
 - `set_sound_description_v1(track_id, SoundV1, vbr)` writes a QTFF
   `SoundDescriptionV1` (p. 101) audio entry — version 1 with the four
   fixed-compression-ratio longs, `vbr` selecting the p. 102 VBR "third
@@ -647,8 +705,19 @@ The walker is injection-hardened for network-supplied input:
   (`stsd`, `keys`, `chan`, `dref`, `sgpd`, …) reject any declared
   count whose minimum on-disk footprint exceeds the remaining body
   before allocating.
-- Top-level and nested atoms whose declared `size` extends past EOF,
-  or whose `start + size` overflows `u64`, are rejected at the header.
+- Nested atoms whose declared `size` extends past EOF, or whose
+  `start + size` overflows `u64`, are rejected at the header; so is a
+  top-level atom, until the movie atom has been read.
+- Growing files: once `moov` has been read, a top-level atom running
+  past the end is the tail of a movie still being written or
+  downloaded — the `mdat` of a moov-first file, a fragment in
+  progress. The file opens (`is_truncated()`), nothing of the
+  incomplete atom is parsed or allocated, every sample whose bytes are
+  present reads back and the first missing one fails at its own read.
+- A frame-counted sound track costs a queue entry per packet, so the
+  declared-sample bound counts its packets and (byte-backed) chunks: a
+  forged four-billion-frame table in a kilobyte file is refused, and a
+  one-hour PCM track is 168 750 entries.
 
 Pinned by synthetic robustness test suites (forged sizes, truncation
 sweeps, random-byte fuzz, extended-size overflow).
@@ -665,9 +734,55 @@ pass with discard emission on (`emit_never_presented`) plus the
 typed elst summary accessors, and a fourth pass that attaches an
 always-failing data-reference opener (never touching filesystem or
 network) so the external-media resolution + sticky-failure cache face
-hostile `dref` tables. Alias
-resolution is excluded so a fuzz input can't reach the network or
-filesystem. A daily 30-minute run is scheduled.
+hostile `dref` tables, and a fifth that re-cuts frame-counted sound
+at both packet-size extremes and seeks into the middle of frame runs.
+Alias resolution is excluded so a fuzz input can't reach the network or
+filesystem. A second target (`mux`) turns the input into a
+valid-by-construction recipe and asserts the round trip through both
+writers — the buffered `MovMuxer` across chunk strategies and `moov`
+placements, and the streaming registry muxer with interleaved packets,
+frame-counted sound and derived edit lists. A daily 30-minute run is
+scheduled.
+
+## Performance
+
+`cargo bench --bench long_file` synthesises a one-hour movie (108 000
+video frames with reordering, 168 750 compressed-audio packets, an
+hour of 48 kHz 8-bit PCM; 259 MiB of payload), muxes it through the
+registry `Muxer`, then opens, drains and seeks it. Apple M-series,
+release build, medians of three runs on a machine shared with other
+builds; "before" is the revision this work started from (0.0.7).
+
+| one-hour movie | before | after |
+|---|---|---|
+| mux (discarding sink) | 0.092 s — 3.4 M packets/s | 0.015 s — 20 M packets/s |
+| mux peak memory (259 MiB of source packets included) | 1 257 MB | 400 MB |
+| open | 3.4 ms | 2.9 ms |
+| drain, movie in memory | 0.065 s — 4.8 M packets/s | 0.016 s — 19.5 M packets/s |
+| drain, from disk through a plain `File` | 0.693 s — 451 k packets/s | 0.128 s — 2.45 M packets/s |
+| seek + first packet (1 000 random targets) | 146 µs | 0.25 µs |
+
+The open / drain / seek rows read the same file (the 0.0.7 muxer's
+track-contiguous layout) with both versions. The streaming muxer's own
+interleaved output has 254 250 chunks instead of 3 and opens in 8.7 ms.
+
+Uncompressed sound written by a black-box encoder (`MOV_BENCH_FILE=`):
+
+| PCM movie | before | after |
+|---|---|---|
+| 10 min, 48 kHz mono 8-bit (28.8 M frames): open | 250 ms | 0.2 ms |
+| — peak memory | 12.5 GB | 34 MB |
+| — drain | 28.8 M one-frame packets, 1.3 s | 28 125 packets, 7 ms |
+| — seek + first packet | 22.5 ms | 0.3 µs |
+| 1 h, 48 kHz stereo 16-bit (172.8 M frames, 691 MB): open | not run — 8.3 GB of queue entries | 1.3 ms |
+| — drain, movie in memory | — | 168 750 packets, 0.022 s |
+
+Where it went: a frame-counted sound track is queued per packet rather
+than per frame; seeking binary-searches a per-track sync index instead
+of scanning the queue; a sample whose bytes the input is known to hold
+is read with one exact allocation and one read, with no seek between
+consecutive samples; the registry muxer writes payloads as they arrive
+and keeps a table row per packet instead of three copies of the movie.
 
 ## Standalone build
 

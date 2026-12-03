@@ -38,6 +38,11 @@ oxideav-core = { version = "0.1", optional = true }
 # parsing surface, not of the framework wiring.
 compcol = { version = "0.6", default-features = false, features = ["zlib"] }
 
+[[bench]]
+name = "long_file"
+harness = false
+required-features = ["registry"]
+
 # `Demuxer::packet_metadata` (per-packet audio trims) is in the PearTube
 # oxideav-core fork, not yet on crates.io.
 [patch.crates-io]

@@ -184,6 +184,10 @@ struct ExternalMediaWrite {
     data_reference_index: u16,
     /// One location per sample, in sample (decode) order.
     locations: Vec<ExternalSampleLocation>,
+    /// The locations are in **this** file — sample bytes the caller
+    /// has already written ([`MovMuxer::set_written_media`]) — and
+    /// `data_reference_index` names the self-reference.
+    in_file: bool,
 }
 
 /// Per-track sample-auxiliary-information stream destined for a
@@ -1287,6 +1291,29 @@ impl VisualExtensions {
 }
 
 impl TrackWrite {
+    /// `true` when the track carries a table with one row per
+    /// [`MuxSample`], or external sample locations.
+    fn has_per_sample_side_tables(&self) -> bool {
+        self.external_media.as_ref().is_some_and(|e| !e.in_file)
+            || self.sample_aux.is_some()
+            || !self.sample_to_groups.is_empty()
+            || !(self.sdtp.is_empty()
+                && self.stdp.is_empty()
+                && self.padb.is_empty()
+                && self.stsh.is_empty()
+                && self.stps.is_empty()
+                && self.subs.is_empty())
+    }
+
+    /// Table samples [`MuxSample`] `i` stands for: its frame count on
+    /// a frame-counted sound track, else 1.
+    fn table_samples(&self, i: usize) -> u64 {
+        match self.sound_frame_bytes {
+            Some(frame) => u64::from(self.sample_size(i)) / u64::from(frame),
+            None => 1,
+        }
+    }
+
     /// Byte length of sample `i` as the `stsz` / `stz2` table must
     /// report it: the external location's declared size for a track
     /// marked external ([`MovMuxer::set_external_media`] — such
@@ -1442,6 +1469,10 @@ struct TrackWrite {
     /// `shadowed_sample_number`. Empty ⇒ no `stsh`. Set via
     /// [`MovMuxer::set_shadow_sync_samples`].
     stsh: Vec<StshEntry>,
+    /// Partial sync sample numbers (1-based, ascending) for the
+    /// QuickTime `stps` atom; empty ⇒ no atom. Set via
+    /// [`MovMuxer::set_partial_sync_samples`].
+    stps: Vec<u32>,
     /// Optional `stbl`-scope Sub-Sample Information Box (`subs`, ISO/IEC
     /// 14496-12 §8.7.7). When non-empty the muxer emits the sparse
     /// per-sample sub-sample table (delta-coded sample numbers). Empty ⇒
@@ -1515,6 +1546,10 @@ struct TrackWrite {
     /// in-movie 0x2 / in-preview 0x4 / in-poster 0x8). `None` ⇒ the
     /// historical default 0x7. Set via [`MovMuxer::set_track_flags`].
     tkhd_flags: Option<u32>,
+    /// Byte size of one audio frame when the track's sample table
+    /// counts frames ([`MovMuxer::set_sound_frame_size`]): each
+    /// [`MuxSample`] is then a run of whole frames.
+    sound_frame_bytes: Option<u32>,
 }
 
 /// The packed `mdhd.language` value for `"und"` (undetermined) — the
@@ -1735,6 +1770,65 @@ enum MdatSegment {
     /// (§8.7.8/§8.7.9) — always contiguous so the single-entry `saio`
     /// (§8.7.9.3) can address it.
     AuxSlab { track_idx: usize },
+}
+
+/// A planned non-fragmented file: everything but the `mdat` payload,
+/// which is written straight from the tracks' samples.
+struct FilePlan {
+    /// The bytes before the payload (`ftyp`, the `mdat` header, and
+    /// `moov` in the moov-before-mdat placement).
+    head: Vec<u8>,
+    /// The payload, in file order.
+    segments: Vec<MdatSegment>,
+    mdat_body_len: u64,
+    /// The bytes after the payload (`moov` in the default placement).
+    tail: Vec<u8>,
+}
+
+/// Gathers the many small sample writes of an `mdat` into blocks so
+/// an unbuffered writer sees one call per block; a payload at least a
+/// block long goes through directly.
+struct BlockWriter<'a, W: Write> {
+    inner: &'a mut W,
+    block: Vec<u8>,
+}
+
+impl<'a, W: Write> BlockWriter<'a, W> {
+    const BLOCK: usize = 256 * 1024;
+
+    fn new(inner: &'a mut W) -> Self {
+        Self {
+            inner,
+            block: Vec::with_capacity(Self::BLOCK),
+        }
+    }
+
+    fn finish(mut self) -> std::io::Result<()> {
+        self.inner.write_all(&self.block)?;
+        self.block.clear();
+        Ok(())
+    }
+}
+
+impl<W: Write> Write for BlockWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.block.len() + buf.len() > Self::BLOCK {
+            self.inner.write_all(&self.block)?;
+            self.block.clear();
+        }
+        if buf.len() >= Self::BLOCK {
+            self.inner.write_all(buf)?;
+        } else {
+            self.block.extend_from_slice(buf);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.write_all(&self.block)?;
+        self.block.clear();
+        self.inner.flush()
+    }
 }
 
 /// Writer-side counterpart of [`crate::demuxer::MovDemuxer`]. Builds a
@@ -2091,6 +2185,7 @@ impl MovMuxer {
             stdp: Vec::new(),
             padb: Vec::new(),
             stsh: Vec::new(),
+            stps: Vec::new(),
             subs: Vec::new(),
             load: None,
             clipping: None,
@@ -2104,6 +2199,7 @@ impl MovMuxer {
             tkhd_alternate_group: 0,
             tkhd_volume: None,
             tkhd_flags: None,
+            sound_frame_bytes: None,
         });
         self.tracks.len() as u32
     }
@@ -2443,6 +2539,65 @@ impl MovMuxer {
         Ok(())
     }
 
+    /// Declare an audio track's sample table **frame-counted**: every
+    /// table sample is one audio frame of `bytes_per_frame` bytes and
+    /// one media tick (QTFF 2012-08-14 p. 179 — for uncompressed
+    /// audio "a frame is one sample from each channel"), which is how
+    /// uncompressed sound (`raw ` / `twos` / `sowt` / `in24` / `in32`
+    /// / `fl32` / `fl64` / `lpcm`, and the one-byte-per-sample `ulaw`
+    /// / `alaw`) is stored. Each [`MuxSample`] of the track is then a
+    /// run of whole frames: the `stsz` states the constant frame
+    /// size and the total frame count, the `stts` one tick per frame,
+    /// and the chunk tables count frames.
+    ///
+    /// Errors on an unknown or non-audio track, a zero frame size, a
+    /// sample whose byte length is not a whole number of frames or
+    /// whose duration is not its frame count (the media timescale
+    /// must be the sample rate), a non-sync sample or a composition
+    /// offset, more than `u32::MAX` frames, and a track carrying
+    /// per-sample side tables or external media. The fragmented path
+    /// does not write frame-counted tracks.
+    pub fn set_sound_frame_size(&mut self, track_id: u32, bytes_per_frame: u32) -> Result<()> {
+        let t = self.audio_track_mut(track_id)?;
+        if bytes_per_frame == 0 {
+            return Err(Error::invalid("MOV: sound frame size must be non-zero"));
+        }
+        if t.has_per_sample_side_tables() {
+            return Err(Error::invalid(
+                "MOV: a frame-counted sound track carries no per-sample side tables or external media",
+            ));
+        }
+        let mut frames = 0u64;
+        for (i, s) in t.samples.iter().enumerate() {
+            let len = u64::from(t.sample_size(i));
+            let n = len / u64::from(bytes_per_frame);
+            if n == 0 || !len.is_multiple_of(u64::from(bytes_per_frame)) {
+                return Err(Error::invalid(format!(
+                    "MOV: sample {i} holds {len} bytes, not a whole number of {bytes_per_frame}-byte sound frames"
+                )));
+            }
+            if u64::from(s.duration) != n {
+                return Err(Error::invalid(format!(
+                    "MOV: sample {i} holds {n} sound frames but lasts {} ticks (one tick per frame)",
+                    s.duration
+                )));
+            }
+            if !s.keyframe || s.composition_offset != 0 {
+                return Err(Error::invalid(format!(
+                    "MOV: sound frame run {i} must be a sync sample without a composition offset"
+                )));
+            }
+            frames += n;
+        }
+        if frames > u64::from(u32::MAX) {
+            return Err(Error::invalid(
+                "MOV: more sound frames than a sample table can count",
+            ));
+        }
+        t.sound_frame_bytes = Some(bytes_per_frame);
+        Ok(())
+    }
+
     /// Write this audio track's `stsd` entry as a QTFF **Sound Sample
     /// Description version 2** (QTFF 2012-08-14 pp. 181–182): version
     /// 2, the fixed back-compatibility constants in the version-0
@@ -2747,7 +2902,11 @@ impl MovMuxer {
         // Re-validate a previously-declared external marking: its
         // 1-based index must still name a non-self entry of the new
         // table.
-        if let Some(ext) = &self.tracks[idx].external_media {
+        if let Some(ext) = self.tracks[idx]
+            .external_media
+            .as_ref()
+            .filter(|e| !e.in_file)
+        {
             check_external_dref_entry(references, ext.data_reference_index)?;
         }
         self.tracks[idx].data_references = references.to_vec();
@@ -2854,8 +3013,68 @@ impl MovMuxer {
         self.tracks[idx].external_media = Some(ExternalMediaWrite {
             data_reference_index,
             locations: locations.to_vec(),
+            in_file: false,
         });
         Ok(())
+    }
+
+    /// Declare a track's sample bytes **already written** into the
+    /// output file by the caller, one location (absolute file offset
+    /// and size) per sample; the samples themselves carry no data.
+    /// The streaming counterpart of the buffered layout: the caller
+    /// lays the `mdat` payload down as packets arrive and asks for the
+    /// movie resource alone ([`Self::encode_movie_resource`]).
+    ///
+    /// Offsets are absolute in the output file and are written to the
+    /// chunk-offset table as given (`co64` once any passes 4 GiB);
+    /// byte-contiguous samples share a chunk. Errors on an unknown
+    /// track, a location count other than the sample count, or a
+    /// sample that carries data.
+    pub fn set_written_media(
+        &mut self,
+        track_id: u32,
+        locations: Vec<ExternalSampleLocation>,
+    ) -> Result<()> {
+        let t = (track_id as usize)
+            .checked_sub(1)
+            .and_then(|i| self.tracks.get_mut(i))
+            .ok_or_else(|| Error::invalid(format!("MOV muxer: unknown track id {track_id}")))?;
+        if locations.len() != t.samples.len() || t.samples.iter().any(|s| !s.data.is_empty()) {
+            return Err(Error::invalid(
+                "MOV muxer: written media needs one location per data-less sample",
+            ));
+        }
+        t.external_media = Some(ExternalMediaWrite {
+            data_reference_index: self_ref_index(&t.data_references),
+            locations,
+            in_file: true,
+        });
+        Ok(())
+    }
+
+    /// The framed `moov` atom of a movie whose every track's media is
+    /// already in place ([`Self::set_written_media`] /
+    /// [`Self::set_external_media`]).
+    pub fn encode_movie_resource(&self) -> Result<Vec<u8>> {
+        if self.tracks.is_empty() {
+            return Err(Error::invalid("MOV muxer: at least one track required"));
+        }
+        if let Some(i) = self
+            .tracks
+            .iter()
+            .position(|t| t.samples.is_empty() || t.external_media.is_none())
+        {
+            return Err(Error::invalid(format!(
+                "MOV muxer: track {} has no samples in place",
+                i + 1
+            )));
+        }
+        let (chunks, aux_offsets) = self.layout_segments(&[], 0);
+        let need_co64 = chunks.iter().flatten().any(|c| c.offset > u32::MAX as u64);
+        let moov = build_moov(self, &chunks, need_co64, &aux_offsets);
+        let mut out = Vec::with_capacity(moov.len() + 8);
+        push_atom(&mut out, *b"moov", &moov);
+        Ok(out)
     }
 
     /// Set a previously-added track's media language — the packed
@@ -3097,6 +3316,49 @@ impl MovMuxer {
             )));
         }
         self.tracks[idx].padb = pads.to_vec();
+        Ok(())
+    }
+
+    /// List a track's **partial sync samples** in a QuickTime `stps`
+    /// atom (QTFF 2012-08-14 pp. 108 – 109), written after the sync
+    /// sample table. `sample_numbers` are 1-based; they are sorted,
+    /// and an empty list removes the atom. "Since such samples are
+    /// not full sync samples, they should not also be listed in the
+    /// sync sample atom": a number naming a sample added as a
+    /// keyframe is refused, as is a duplicate or a number past the
+    /// track's sample count. QuickTime-only; round-trips onto
+    /// [`crate::SampleTable::stps`].
+    pub fn set_partial_sync_samples(
+        &mut self,
+        track_id: u32,
+        sample_numbers: &[u32],
+    ) -> Result<()> {
+        let idx = self.track_index(track_id, "set_partial_sync_samples")?;
+        let t = &self.tracks[idx];
+        let mut sorted = sample_numbers.to_vec();
+        sorted.sort_unstable();
+        if sorted.windows(2).any(|w| w[0] == w[1]) {
+            return Err(Error::invalid(
+                "MOV muxer: stps lists a sample number twice",
+            ));
+        }
+        for &n in &sorted {
+            let sample = n
+                .checked_sub(1)
+                .and_then(|i| t.samples.get(i as usize))
+                .ok_or_else(|| {
+                    Error::invalid(format!(
+                        "MOV muxer: stps sample number {n} out of range 1..={}",
+                        t.samples.len()
+                    ))
+                })?;
+            if sample.keyframe {
+                return Err(Error::invalid(format!(
+                    "MOV muxer: sample {n} is a sync sample and cannot also be a partial sync sample"
+                )));
+            }
+        }
+        self.tracks[idx].stps = sorted;
         Ok(())
     }
 
@@ -3613,15 +3875,34 @@ impl MovMuxer {
     /// (8-byte header + one chunk per track in track order) → `moov`.
     /// Returns the total bytes written.
     pub fn write_to<W: Write>(&self, w: &mut W) -> Result<u64> {
-        let bytes = self.encode_to_vec()?;
-        w.write_all(&bytes).map_err(Error::from)?;
-        Ok(bytes.len() as u64)
+        let plan = self.plan_file()?;
+        w.write_all(&plan.head).map_err(Error::from)?;
+        // Sample payloads go to the writer through one bounded block
+        // rather than an in-memory copy of the whole `mdat`.
+        let mut block = BlockWriter::new(w);
+        self.emit_segments(&mut block, &plan.segments)
+            .and_then(|()| block.finish())
+            .map_err(Error::from)?;
+        w.write_all(&plan.tail).map_err(Error::from)?;
+        Ok(plan.head.len() as u64 + plan.mdat_body_len + plan.tail.len() as u64)
     }
 
-    /// Two-pass build: first lay out the file in memory so chunk
-    /// offsets are known, then return the result. Used by both
-    /// `write_to` and the integration tests' in-memory roundtrip.
+    /// The whole file in memory — [`Self::write_to`] into a `Vec`.
     pub fn encode_to_vec(&self) -> Result<Vec<u8>> {
+        let plan = self.plan_file()?;
+        let mut out =
+            Vec::with_capacity(plan.head.len() + plan.mdat_body_len as usize + plan.tail.len());
+        out.extend_from_slice(&plan.head);
+        self.emit_segments(&mut out, &plan.segments)
+            .map_err(Error::from)?;
+        out.extend_from_slice(&plan.tail);
+        Ok(out)
+    }
+
+    /// Two-pass layout: predict the file layout so chunk offsets are
+    /// known, then build everything but the `mdat` payload — the
+    /// bytes before it (`head`) and after it (`tail`).
+    fn plan_file(&self) -> Result<FilePlan> {
         if self.tracks.is_empty() {
             return Err(Error::invalid("MOV muxer: at least one track required"));
         }
@@ -3634,6 +3915,15 @@ impl MovMuxer {
             }
         }
         self.validate_data_reference_tables()?;
+        for (i, t) in self.tracks.iter().enumerate() {
+            if t.sound_frame_bytes.is_some() && t.has_per_sample_side_tables() {
+                return Err(Error::invalid(format!(
+                    "MOV muxer: track {} is a frame-counted sound track and carries no \
+                     per-sample side tables or external media",
+                    i + 1
+                )));
+            }
+        }
 
         // ── Pass 1: predict the file layout to compute mdat chunk
         //    offsets per track. The `ftyp` is fixed at 28 bytes
@@ -3655,7 +3945,13 @@ impl MovMuxer {
             8
         };
         if self.moov_placement == MoovPlacement::BeforeMdat {
-            return self.encode_faststart(&segments, ftyp_size, mdat_body_len, mdat_header_len);
+            let head = self.faststart_head(&segments, ftyp_size, mdat_body_len, mdat_header_len)?;
+            return Ok(FilePlan {
+                head,
+                segments,
+                mdat_body_len,
+                tail: Vec::new(),
+            });
         }
         let mdat_payload_offset = ftyp_size + mdat_header_len;
 
@@ -3666,13 +3962,12 @@ impl MovMuxer {
         let (chunks, aux_offsets) = self.layout_segments(&segments, mdat_payload_offset);
         let need_co64 = chunks.iter().flatten().any(|c| c.offset > u32::MAX as u64);
 
-        // ── Pass 2: emit bytes.
-        let mut out =
-            Vec::with_capacity((ftyp_size + mdat_header_len + mdat_body_len + 4096) as usize);
-        out.extend_from_slice(&build_ftyp());
-        emit_mdat_header(&mut out, mdat_body_len);
-        self.emit_segments(&mut out, &segments);
+        // ── Pass 2: the bytes around the payload.
+        let mut head = Vec::with_capacity((ftyp_size + mdat_header_len) as usize);
+        head.extend_from_slice(&build_ftyp());
+        emit_mdat_header(&mut head, mdat_body_len);
         let moov = build_moov(self, &chunks, need_co64, &aux_offsets);
+        let mut tail = Vec::with_capacity(moov.len() + 8);
         if self.compress_movie_resource {
             // QTFF p. 30: the complete movie resource is the full `moov`
             // atom (its 8-byte header included). p. 81: compress that
@@ -3688,11 +3983,16 @@ impl MovMuxer {
             // `moov`.
             let mut compressed_moov = Vec::new();
             push_atom(&mut compressed_moov, *b"cmov", &cmov.to_body_bytes());
-            push_atom(&mut out, *b"moov", &compressed_moov);
+            push_atom(&mut tail, *b"moov", &compressed_moov);
         } else {
-            push_atom(&mut out, *b"moov", &moov);
+            push_atom(&mut tail, *b"moov", &moov);
         }
-        Ok(out)
+        Ok(FilePlan {
+            head,
+            segments,
+            mdat_body_len,
+            tail,
+        })
     }
 
     /// Faststart emission: `ftyp` + `moov` + `mdat`, the "global movie
@@ -3710,7 +4010,7 @@ impl MovMuxer {
     /// the mdat base from its size, and repeat until the size is
     /// stable. Widths only ever widen as offsets grow, so the loop is
     /// monotone and converges in a handful of iterations.
-    fn encode_faststart(
+    fn faststart_head(
         &self,
         segments: &[MdatSegment],
         ftyp_size: u64,
@@ -3737,13 +4037,11 @@ impl MovMuxer {
             let moov = build_moov(self, &chunks, need_co64, &aux_offsets);
             let new_len = moov.len() as u64 + 8;
             if new_len == moov_atom_len {
-                let mut out = Vec::with_capacity(
-                    (ftyp_size + moov_atom_len + mdat_header_len + mdat_body_len) as usize,
-                );
+                let mut out =
+                    Vec::with_capacity((ftyp_size + moov_atom_len + mdat_header_len) as usize);
                 out.extend_from_slice(&build_ftyp());
                 push_atom(&mut out, *b"moov", &moov);
                 emit_mdat_header(&mut out, mdat_body_len);
-                self.emit_segments(&mut out, segments);
                 return Ok(out);
             }
             moov_atom_len = new_len;
@@ -3764,7 +4062,7 @@ impl MovMuxer {
     /// the media's data is in the same file as the movie atom").
     fn validate_data_reference_tables(&self) -> Result<()> {
         for (i, t) in self.tracks.iter().enumerate() {
-            if t.external_media.is_none()
+            if t.external_media.as_ref().is_none_or(|e| e.in_file)
                 && !t.data_references.is_empty()
                 && !t
                     .data_references
@@ -3960,11 +4258,17 @@ impl MovMuxer {
                 MdatSegment::Chunk {
                     track_idx,
                     sample_count,
-                    ..
-                } => chunks[*track_idx].push(TrackChunk {
-                    offset: cursor,
-                    sample_count: *sample_count as u32,
-                }),
+                    first_sample,
+                } => {
+                    let t = &self.tracks[*track_idx];
+                    let table_samples: u64 = (*first_sample..*first_sample + *sample_count)
+                        .map(|i| t.table_samples(i))
+                        .sum();
+                    chunks[*track_idx].push(TrackChunk {
+                        offset: cursor,
+                        sample_count: table_samples as u32,
+                    })
+                }
                 MdatSegment::AuxSlab { track_idx } => aux_offsets[*track_idx] = Some(cursor),
             }
             cursor += self.segment_len(seg);
@@ -3976,7 +4280,7 @@ impl MovMuxer {
         // run-length `stsc` stays compact.
         for (track_idx, t) in self.tracks.iter().enumerate() {
             if let Some(ext) = &t.external_media {
-                chunks[track_idx] = coalesce_external_chunks(&ext.locations);
+                chunks[track_idx] = coalesce_external_chunks(&ext.locations, t.sound_frame_bytes);
             }
         }
         (chunks, aux_offsets)
@@ -3984,7 +4288,11 @@ impl MovMuxer {
 
     /// Append the planned segments' bytes to `out`, in segment order —
     /// the mirror of [`MovMuxer::layout_segments`].
-    fn emit_segments(&self, out: &mut Vec<u8>, segments: &[MdatSegment]) {
+    fn emit_segments<W: Write>(
+        &self,
+        out: &mut W,
+        segments: &[MdatSegment],
+    ) -> std::io::Result<()> {
         for seg in segments {
             match seg {
                 MdatSegment::Chunk {
@@ -3995,18 +4303,19 @@ impl MovMuxer {
                     for s in &self.tracks[*track_idx].samples
                         [*first_sample..*first_sample + *sample_count]
                     {
-                        out.extend_from_slice(&s.data);
+                        out.write_all(&s.data)?;
                     }
                 }
                 MdatSegment::AuxSlab { track_idx } => {
                     if let Some(aux) = &self.tracks[*track_idx].sample_aux {
                         for blob in &aux.per_sample {
-                            out.extend_from_slice(blob);
+                            out.write_all(blob)?;
                         }
                     }
                 }
             }
         }
+        Ok(())
     }
 
     /// Emit the fragmented file to a writer.
@@ -4048,6 +4357,16 @@ impl MovMuxer {
             }
         }
         self.validate_data_reference_tables()?;
+        if let Some(i) = self
+            .tracks
+            .iter()
+            .position(|t| t.sound_frame_bytes.is_some())
+        {
+            return Err(Error::unsupported(format!(
+                "MOV muxer: track {} is a frame-counted sound track, which the fragmented path does not write",
+                i + 1
+            )));
+        }
         match mode {
             FragmentationMode::ByDuration(0) => {
                 return Err(Error::invalid(
@@ -4265,7 +4584,7 @@ impl MovMuxer {
 
 // ─────────────────────────── encoders ───────────────────────────
 
-fn build_ftyp() -> Vec<u8> {
+pub(crate) fn build_ftyp() -> Vec<u8> {
     // Body: major(4) + minor(4) + compatible_brands.
     // We pick `qt  ` as major and list `qt  ` + `isom` + `mp42` for
     // broad downstream tooling acceptance. Total body = 4+4+12 = 20
@@ -5254,6 +5573,17 @@ fn build_stbl(
     if let Some(stss_atom) = build_stss(t) {
         push_atom(&mut stbl, *b"stss", &stss_atom);
     }
+    if !t.stps.is_empty() {
+        // QTFF 2012-08-14 p. 108: version + flags, entry count, the
+        // sample numbers.
+        let mut stps = Vec::with_capacity(8 + t.stps.len() * 4);
+        stps.extend_from_slice(&0u32.to_be_bytes());
+        stps.extend_from_slice(&(t.stps.len() as u32).to_be_bytes());
+        for n in &t.stps {
+            stps.extend_from_slice(&n.to_be_bytes());
+        }
+        push_atom(&mut stbl, *b"stps", &stps);
+    }
     push_atom(&mut stbl, *b"stsc", &build_stsc(chunks));
     push_sample_size_atom(&mut stbl, t);
     if need_co64 {
@@ -5833,15 +6163,26 @@ fn check_external_dref_entry(refs: &[DataReferenceWrite], index: u16) -> Result<
 /// previous one ended) forms one chunk, matching the demuxer's
 /// within-chunk offset recovery (chunk offset + sum of preceding
 /// sample sizes). Any gap or backward jump opens a new chunk.
-fn coalesce_external_chunks(locations: &[ExternalSampleLocation]) -> Vec<TrackChunk> {
+fn coalesce_external_chunks(
+    locations: &[ExternalSampleLocation],
+    sound_frame_bytes: Option<u32>,
+) -> Vec<TrackChunk> {
     let mut out: Vec<TrackChunk> = Vec::new();
     let mut expected_next: u64 = 0;
     for l in locations {
+        // Table samples at this location: its frames on a
+        // frame-counted sound track.
+        let samples = sound_frame_bytes.map_or(1, |frame| l.size / frame);
         match out.last_mut() {
-            Some(last) if l.offset == expected_next => last.sample_count += 1,
+            Some(last)
+                if l.offset == expected_next
+                    && last.sample_count.checked_add(samples).is_some() =>
+            {
+                last.sample_count += samples
+            }
             _ => out.push(TrackChunk {
                 offset: l.offset,
-                sample_count: 1,
+                sample_count: samples,
             }),
         }
         expected_next = l.offset.saturating_add(l.size as u64);
@@ -5879,10 +6220,16 @@ fn build_stts(t: &TrackWrite) -> Vec<u8> {
     // Run-length-encode consecutive samples with the same duration.
     // ISO/IEC 14496-12 §8.6.1.2.
     let mut runs: Vec<(u32, u32)> = Vec::new();
-    for s in &t.samples {
-        match runs.last_mut() {
-            Some(last) if last.1 == s.duration => last.0 += 1,
-            _ => runs.push((1, s.duration)),
+    if t.sound_frame_bytes.is_some() {
+        // One tick per frame (validated by `set_sound_frame_size`).
+        let frames: u64 = (0..t.samples.len()).map(|i| t.table_samples(i)).sum();
+        runs.push((frames as u32, 1));
+    } else {
+        for s in &t.samples {
+            match runs.last_mut() {
+                Some(last) if last.1 == s.duration => last.0 += 1,
+                _ => runs.push((1, s.duration)),
+            }
         }
     }
     let mut p = Vec::with_capacity(8 + runs.len() * 8);
@@ -6090,7 +6437,7 @@ fn push_sample_size_atom(stbl: &mut Vec<u8>, t: &TrackWrite) {
 /// smaller than `stsz`'s 32-bit table by enough to matter here, so we
 /// only emit the 4- and 8-bit narrow forms that genuinely save space.
 fn build_stz2(t: &TrackWrite) -> Option<Vec<u8>> {
-    if !t.compact_sample_size {
+    if !t.compact_sample_size || t.sound_frame_bytes.is_some() {
         return None;
     }
     let n = t.samples.len();
@@ -6144,6 +6491,15 @@ fn build_stz2(t: &TrackWrite) -> Option<Vec<u8>> {
 }
 
 fn build_stsz(t: &TrackWrite) -> Vec<u8> {
+    if let Some(frame) = t.sound_frame_bytes {
+        // Frame-counted sound: every table sample is one frame.
+        let frames: u64 = (0..t.samples.len()).map(|i| t.table_samples(i)).sum();
+        let mut p = Vec::with_capacity(12);
+        p.extend_from_slice(&0u32.to_be_bytes()); // ver+flags
+        p.extend_from_slice(&frame.to_be_bytes()); // sample_size
+        p.extend_from_slice(&(frames as u32).to_be_bytes());
+        return p;
+    }
     // Uniform sample size if every sample is the same length;
     // per-sample table otherwise.
     let n = t.samples.len();
@@ -7146,6 +7502,7 @@ mod tests {
             stdp: Vec::new(),
             padb: Vec::new(),
             stsh: Vec::new(),
+            stps: Vec::new(),
             subs: Vec::new(),
             load: None,
             clipping: None,
@@ -7159,6 +7516,7 @@ mod tests {
             tkhd_alternate_group: 0,
             tkhd_volume: None,
             tkhd_flags: None,
+            sound_frame_bytes: None,
         };
         let stts = build_stts(&t);
         // ver+flags(4) | entry_count=1(4) | run: count=3, duration=33 (8) = 16 bytes total.
@@ -7214,6 +7572,7 @@ mod tests {
             stdp: Vec::new(),
             padb: Vec::new(),
             stsh: Vec::new(),
+            stps: Vec::new(),
             subs: Vec::new(),
             load: None,
             clipping: None,
@@ -7227,6 +7586,7 @@ mod tests {
             tkhd_alternate_group: 0,
             tkhd_volume: None,
             tkhd_flags: None,
+            sound_frame_bytes: None,
         }
     }
 
@@ -7683,6 +8043,7 @@ mod tests {
             stdp: Vec::new(),
             padb: Vec::new(),
             stsh: Vec::new(),
+            stps: Vec::new(),
             subs: Vec::new(),
             load: None,
             clipping: None,
@@ -7696,6 +8057,7 @@ mod tests {
             tkhd_alternate_group: 0,
             tkhd_volume: None,
             tkhd_flags: None,
+            sound_frame_bytes: None,
         };
         assert!(build_stss(&t).is_none());
     }
@@ -7732,6 +8094,7 @@ mod tests {
             stdp: Vec::new(),
             padb: Vec::new(),
             stsh: Vec::new(),
+            stps: Vec::new(),
             subs: Vec::new(),
             load: None,
             clipping: None,
@@ -7745,6 +8108,7 @@ mod tests {
             tkhd_alternate_group: 0,
             tkhd_volume: None,
             tkhd_flags: None,
+            sound_frame_bytes: None,
         };
         // synth_video_samples marks i % 5 == 0 as keyframes ⇒ 0, 5, 10
         let body = build_stss(&t).expect("stss should be emitted");
@@ -7809,6 +8173,7 @@ mod tests {
             stdp: Vec::new(),
             padb: Vec::new(),
             stsh: Vec::new(),
+            stps: Vec::new(),
             subs: Vec::new(),
             load: None,
             clipping: None,
@@ -7822,6 +8187,7 @@ mod tests {
             tkhd_alternate_group: 0,
             tkhd_volume: None,
             tkhd_flags: None,
+            sound_frame_bytes: None,
         };
         let stsz = build_stsz(&t);
         assert_eq!(stsz.len(), 12);
@@ -7877,6 +8243,7 @@ mod tests {
             stdp: Vec::new(),
             padb: Vec::new(),
             stsh: Vec::new(),
+            stps: Vec::new(),
             subs: Vec::new(),
             load: None,
             clipping: None,
@@ -7890,6 +8257,7 @@ mod tests {
             tkhd_alternate_group: 0,
             tkhd_volume: None,
             tkhd_flags: None,
+            sound_frame_bytes: None,
         };
         let stsz = build_stsz(&t);
         // sample_size = 0 → table follows
@@ -8391,7 +8759,7 @@ mod tests {
                 size: 4,
             }, // backward ⇒ new chunk
         ];
-        let chunks = coalesce_external_chunks(&locs);
+        let chunks = coalesce_external_chunks(&locs, None);
         assert_eq!(chunks.len(), 3);
         assert_eq!((chunks[0].offset, chunks[0].sample_count), (0, 3));
         assert_eq!((chunks[1].offset, chunks[1].sample_count), (100, 2));

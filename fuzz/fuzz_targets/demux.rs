@@ -178,7 +178,11 @@ fuzz_target!(|data: &[u8]| {
         }
     }
     if let Some(asc) = oxideav_mov::AudioSpecificConfig::parse(&data[..data.len().min(64)]) {
-        let _ = (asc.output_sample_rate(), asc.output_channels(), asc.coded_channels());
+        let _ = (
+            asc.output_sample_rate(),
+            asc.output_channels(),
+            asc.coded_channels(),
+        );
     }
 
     // Touch the round-162 / round-105 / round-114 / round-125 /
@@ -507,6 +511,41 @@ fuzz_target!(|data: &[u8]| {
     for _ in 0..MAX_PACKETS_PER_INPUT {
         if dmx.next_packet().is_err() {
             break;
+        }
+    }
+
+    // Frame-counted sound packeting: rebuild the queue at both
+    // extremes (one frame per packet, the widest packets) and seek
+    // into the middle of frame runs, so hostile constant-size tables
+    // and version-1 / version-2 byte ratios go through the run cutter
+    // and the mid-run seek arithmetic.
+    for frames in [1u32, u32::MAX, 0] {
+        if dmx.set_sound_frames_per_packet(frames).is_err() {
+            continue;
+        }
+        let _ = dmx.sound_frames_per_packet();
+        for ti in 0..ntracks {
+            let _ = dmx.partial_sync_samples(ti);
+            let _ = dmx.sound_packeting(ti);
+            for pts in [1i64, 1023, 1025, 65_537, i64::MAX] {
+                let _ = dmx.seek_to(ti as u32, pts);
+                let _ = dmx.next_packet();
+            }
+        }
+        let _ = dmx.seek_to(0, 0);
+        for _ in 0..MAX_PACKETS_PER_INPUT {
+            if dmx.next_packet().is_err() {
+                break;
+            }
+        }
+    }
+    let _ = dmx.set_sound_frames_per_packet(oxideav_mov::DEFAULT_SOUND_FRAMES_PER_PACKET);
+    let _ = dmx.is_truncated();
+    let _ = dmx.duration_micros();
+    for ti in 0..ntracks {
+        if let Ok(Some(start)) = dmx.start_timecode(ti) {
+            let _ = start.frame_number();
+            let _ = start.timecode();
         }
     }
 
